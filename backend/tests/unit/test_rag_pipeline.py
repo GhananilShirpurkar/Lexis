@@ -1,9 +1,13 @@
 import tempfile
-from unittest.mock import patch, MagicMock
-from hypothesis import given, settings as h_settings, HealthCheck, strategies as st
+from unittest.mock import MagicMock, patch
+
 import pytest
-from app.rag.pipeline import index_document, generate_summary
 from app.config import settings
+from app.rag.pipeline import generate_summary, index_document
+from hypothesis import HealthCheck, given
+from hypothesis import settings as h_settings
+from hypothesis import strategies as st
+
 
 @given(
     content=st.text(alphabet=[" ", "\t", "\n", "\r", "\v", "\f"], min_size=0, max_size=500),
@@ -142,9 +146,10 @@ def test_property_retrieval_chunk_limit(num_chunks):
     import asyncio
     import json
     import uuid
-    from llama_index.core.schema import NodeWithScore, TextNode
-    from app.rag.pipeline import query
+
     from app.models.chat import Chat
+    from app.rag.pipeline import query
+    from llama_index.core.schema import NodeWithScore, TextNode
 
     # Setup mock nodes
     mock_nodes = [
@@ -236,4 +241,155 @@ def test_property_retrieval_chunk_limit(num_chunks):
             assert len(prompt_nodes_passed) <= 5
             assert len(prompt_nodes_passed) == min(num_chunks, 5)
             mock_llm_call.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Additional RAG Pipeline Tests: Chunking, Node Splitting, & Query Retrieval
+# ---------------------------------------------------------------------------
+
+
+def test_index_document_chunks_large_text_into_multiple_nodes(monkeypatch, tmp_path):
+    """Verify SentenceSplitter splits a large document into multiple indexed nodes."""
+    from app.rag.pipeline import index_document
+
+    monkeypatch.setattr(settings, "STORAGE_INDICES_DIR", str(tmp_path))
+    monkeypatch.setattr(settings, "FORCE_MOCK_S3", True)
+    monkeypatch.setattr(settings, "FORCE_MOCK_LLM", True)
+
+    # ~1,800 words exceeds default 1024-token SentenceSplitter chunk size
+    paragraph = (
+        "Distributed consensus protocols maintain state machine replication across "
+        "multiple availability zones using leader leases and quorum commits. "
+    )
+    large_text = "\n\n".join([f"Section {i}: {paragraph * 5}" for i in range(20)])
+
+    res = index_document(large_text.encode("utf-8"), "consensus_spec.txt", "user-1", "doc-1")
+    nodes = list(res["index"].docstore.docs.values())
+
+    assert len(nodes) > 1
+    assert all(n.metadata.get("file_name") == "consensus_spec.txt" for n in nodes)
+
+
+def test_index_document_sanitizes_control_characters(monkeypatch, tmp_path):
+    """Verify NUL bytes and stray control characters are stripped during indexing."""
+    from app.rag.pipeline import index_document
+
+    monkeypatch.setattr(settings, "STORAGE_INDICES_DIR", str(tmp_path))
+    monkeypatch.setattr(settings, "FORCE_MOCK_S3", True)
+    monkeypatch.setattr(settings, "FORCE_MOCK_LLM", True)
+
+    dirty = b"Clean header\x00\x07\x1b body content for retrieval."
+    res = index_document(dirty, "dirty.txt", "user-2", "doc-2")
+
+    assert "\x00" not in res["text"]
+    assert "\x07" not in res["text"]
+    assert "Clean header" in res["text"]
+
+
+def test_retrieve_context_returns_top_k_nodes(monkeypatch, tmp_path):
+    """Verify retrieve_context loads persisted VectorStoreIndex and respects top_k."""
+    from app.rag.pipeline import index_document, retrieve_context
+
+    monkeypatch.setattr(settings, "STORAGE_INDICES_DIR", str(tmp_path))
+    monkeypatch.setattr(settings, "FORCE_MOCK_S3", True)
+    monkeypatch.setattr(settings, "FORCE_MOCK_LLM", True)
+
+    paragraph = (
+        "Indemnification caps limit aggregate liability to twelve months of fees "
+        "except in cases of willful misconduct or data security incidents. "
+    )
+    large_text = "\n\n".join([f"Clause {i}: {paragraph * 6}" for i in range(15)])
+    index_document(large_text.encode("utf-8"), "msa.txt", "user-3", "doc-3")
+
+    nodes = retrieve_context("user-3", "doc-3", "indemnification liability cap", top_k=3)
+    assert 1 <= len(nodes) <= 3
+    assert all(n.node.metadata.get("file_name") == "msa.txt" for n in nodes)
+
+
+def test_retrieve_context_missing_index_raises_file_not_found(monkeypatch, tmp_path):
+    """Verify retrieve_context raises FileNotFoundError when local and S3 indices are absent."""
+    from app.rag.pipeline import retrieve_context
+
+    monkeypatch.setattr(settings, "STORAGE_INDICES_DIR", str(tmp_path))
+    monkeypatch.setattr(settings, "FORCE_MOCK_S3", True)
+
+    with pytest.raises(FileNotFoundError):
+        retrieve_context("missing-user", "missing-doc", "any query", top_k=5)
+
+
+def test_build_prompt_and_build_prompt_with_web_citations():
+    """Verify prompt builders include document chunks, web sources, and citation rules."""
+    from app.rag.pipeline import build_prompt, build_prompt_with_web
+    from llama_index.core.schema import NodeWithScore, TextNode
+
+    node = NodeWithScore(
+        node=TextNode(
+            text="Failover completes in under 450ms.",
+            metadata={"file_name": "spec.pdf", "page_label": "4"},
+        ),
+        score=0.92,
+    )
+    doc_prompt = build_prompt("What is the failover target?", [node])
+    assert "Source: spec.pdf, Page: 4" in doc_prompt
+    assert "[Page X]" in doc_prompt
+    assert "Failover completes in under 450ms." in doc_prompt
+
+    web_results = [
+        {"title": "Raft Consensus", "url": "https://raft.github.io", "content": "Leader election overview."}
+    ]
+    hybrid_prompt = build_prompt_with_web("Explain failover", [node], web_results)
+    assert "[Document Sources]" in hybrid_prompt
+    assert "[Web Sources]" in hybrid_prompt
+    assert "[Web N: Title](url)" in hybrid_prompt
+    assert "https://raft.github.io" in hybrid_prompt
+
+
+@pytest.mark.asyncio
+async def test_query_web_search_only_without_document():
+    """Verify query() supports web_search_enabled=True even when no document is attached."""
+    import json
+    import uuid
+    from unittest.mock import AsyncMock
+
+    import app.db.base  # noqa: F401  # Register all SQLAlchemy models
+    from app.models.chat import Chat
+    from app.rag.pipeline import query
+
+    mock_db = AsyncMock()
+    mock_result = MagicMock()
+    mock_chat = Chat(
+        id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        current_doc_id=None,
+        last_provider="gemini",
+        title="Web Chat",
+    )
+    mock_result.scalars().first.return_value = mock_chat
+    mock_db.execute.return_value = mock_result
+
+    async def mock_stream(_prompt):
+        yield "Live "
+        yield "answer."
+
+    web_hits = [
+        {"title": "Example Result", "url": "https://example.com", "content": "Live web snippet.", "score": 0.9}
+    ]
+
+    with patch("app.rag.web_search.search_web", return_value=(web_hits, None)), \
+         patch("app.rag.providers.stream_gemini", side_effect=mock_stream):
+        events = []
+        async for ev in query(
+            chat_id=mock_chat.id,
+            user_message="Latest status?",
+            provider="gemini",
+            db=mock_db,
+            web_search_enabled=True,
+        ):
+            events.append(json.loads(ev.replace("data: ", "").strip()))
+
+    event_types = [e["type"] for e in events]
+    assert "web_search_status" in event_types
+    assert "token" in event_types
+    assert event_types[-1] == "done"
+    assert events[-1]["web_sources"][0]["url"] == "https://example.com"
 

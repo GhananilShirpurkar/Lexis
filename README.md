@@ -96,6 +96,17 @@ flowchart TD
 
 ---
 
+## 🧠 Design Decisions
+
+| Decision | Chosen Approach | Trade-off & Rationale |
+|---|---|---|
+| **Index Topology** | **Per-document `VectorStoreIndex`** (`{user_id}/{doc_id}`) | Prioritizes **strict tenant/document isolation** and **O(1) TTL/deletion** (`shutil.rmtree` + S3 prefix delete) with zero metadata-filter leakage risk. Cross-document workspaces fan out `retrieve_context()` in parallel (`asyncio.gather`) across up to 4 documents and merge/re-rank the top chunks at query time. |
+| **LLM Routing** | **Gemini ↔ Groq fallback** (not OpenAI primary) | Pairs Gemini Flash's low cost and large context window with Groq's (`llama-3.3-70b-versatile`) sub-second LPU inference. Using two independent providers prevents single-vendor rate-limit/outage cascades while keeping token costs significantly lower than OpenAI GPT-4o. |
+| **Fault Tolerance** | **Rolling-window Circuit Breaker** (`deque` timestamps) | A simple failure counter accumulates sporadic errors over hours and false-trips. Evicting failures older than `rolling_window` (60s) ensures the breaker trips (`CLOSED → OPEN`) only on sustained failure bursts, then probes recovery (`HALF-OPEN → CLOSED`) after `recovery_timeout` (30s). |
+| **TTL Governance** | **In-process APScheduler** (12h interval) | Document expiration requires multi-system side effects: updating NeonDB status, deleting Tigris S3 objects, purging local `VectorStoreIndex` directories, and inserting 48h warning notifications. DB triggers cannot clean up S3/disk, and external cron adds PaaS container overhead; `AsyncIOScheduler` runs natively inside FastAPI's async lifecycle. |
+
+---
+
 ## 🚀 Product Capabilities
 
 ### 1. Verifiable Source Citation Engine
@@ -266,6 +277,19 @@ EVAL_PROVIDER=gemini RAGAS_LLM=gemini python evaluate.py
 | **Context Recall** | `> 0.89` | Assesses whether all necessary source chunks were retrieved |
 
 *Detailed per-query scoring is saved directly to `evaluation/eval_results.csv`.*
+
+### Load Testing (Locust · 50 Concurrent Users)
+
+Lexis includes a headless Locust load test ([`backend/tests/load/locustfile.py`](./backend/tests/load/locustfile.py)) simulating 50 concurrent users registering, uploading a 1-page PDF, and streaming vector-search RAG queries:
+
+```bash
+cd backend
+FORCE_MOCK_LLM=1 FORCE_MOCK_S3=1 uvicorn app.main:app --host 127.0.0.1 --port 8000
+locust -f tests/load/locustfile.py --headless -u 50 -r 10 -t 20s --host http://127.0.0.1:8000
+```
+
+> **Measured Result (`FORCE_MOCK_LLM=1`, `FORCE_MOCK_S3=1`, single worker + local PostgreSQL):**
+> *"p50=490ms, p99=1100ms at 50 concurrent users. CB opened 0 times."* (317 total requests, 0% failure rate across 50 registrations, 50 PDF uploads, and 167 RAG queries).
 
 ---
 
