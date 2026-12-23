@@ -25,6 +25,12 @@ class JWTMiddleware(BaseHTTPMiddleware):
         # Let public routes pass
         if path == "/" or any(path == prefix or path.startswith(prefix + "/") for prefix in public_prefixes):
             return await call_next(request)
+
+        # Allow read-only access to strictly validated raster avatars (browsers cannot send Bearer headers on <img>)
+        if request.method in ("GET", "HEAD") and path.startswith("/static/avatars/"):
+            response = await call_next(request)
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            return response
             
         auth_header = request.headers.get("Authorization")
         if not auth_header:

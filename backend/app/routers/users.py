@@ -22,6 +22,7 @@ from app.auth.utils import verify_password
 from app.storage.r2_client import delete_file
 from app.config import settings
 from app.cache import cache
+from app.rag.semantic_cache import semantic_cache
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +65,14 @@ class UserSettings(BaseModel):
     citation_mode: str = "inline"
     chunk_size: int = 512
     chunk_overlap: int = 128
-    embedding_model: str = "text-embedding-3-small"
+    embedding_model: str = "gemini-embedding-001"
+    retrieval_mode: str = "hybrid"
+    dense_weight: float = 0.5
+    bm25_weight: float = 0.5
+    rerank_enabled: bool = True
+    candidate_k: int = 15
+    semantic_cache_enabled: bool = True
+    semantic_cache_threshold: float = 0.92
     auto_index: bool = True
     email_notifications: bool = True
     theme: str = "system"
@@ -184,39 +192,82 @@ async def update_onboarding(
 
     await db.commit()
     await db.refresh(current_user)
+    await cache.delete(f"user:{user_id}:profile")
     return await get_profile(request, db)
+
+
+ALLOWED_AVATAR_TYPES = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
+
+
+def _has_valid_image_signature(contents: bytes, content_type: str) -> bool:
+    """Verifies leading magic bytes to reject spoofed Content-Type or SVG payloads."""
+    if content_type == "image/png":
+        return contents.startswith(b"\x89PNG\r\n\x1a\n")
+    if content_type == "image/jpeg":
+        return contents.startswith(b"\xff\xd8\xff")
+    if content_type == "image/gif":
+        return contents.startswith((b"GIF87a", b"GIF89a"))
+    if content_type == "image/webp":
+        return len(contents) >= 12 and contents[:4] == b"RIFF" and contents[8:12] == b"WEBP"
+    return False
+
 
 @router.post("/me/avatar")
 async def upload_avatar(
+    request: Request,
     file: UploadFile = File(...),
-    request: Request = None,
     db: AsyncSession = Depends(get_db)
 ):
     user_id = request.state.user_id
-    if not file.content_type.startswith("image/"):
-        raise HTTPException(status_code=400, detail="File must be an image")
+    content_type = (file.content_type or "").split(";")[0].strip().lower()
+    if content_type not in ALLOWED_AVATAR_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only PNG, JPEG, WebP, and GIF images are allowed (SVG is not supported)."
+        )
 
-    # Limit file size to 2MB max
-    contents = await file.read()
-    if len(contents) > 2 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="Image size exceeds 2MB limit")
+    # Limit file size to 2MB max (read 2MB + 1 byte to detect oversized payloads cleanly)
+    max_bytes = 2 * 1024 * 1024
+    contents = await file.read(max_bytes + 1)
+    if not contents:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Uploaded image is empty.")
+    if len(contents) > max_bytes:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Image size exceeds 2MB limit")
+    if not _has_valid_image_signature(contents, content_type):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="File contents do not match the declared image type.")
 
-    ext = os.path.splitext(file.filename)[1] or ".png"
+    # Derive extension strictly from allowlisted MIME type (never trust uploaded filename)
+    ext = ALLOWED_AVATAR_TYPES[content_type]
     filename = f"{user_id}{ext}"
     static_avatars_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "static", "avatars")
     os.makedirs(static_avatars_dir, exist_ok=True)
     filepath = os.path.join(static_avatars_dir, filename)
 
+    # Clean up any previously stored avatar with a different extension
+    for old_ext in ALLOWED_AVATAR_TYPES.values():
+        old_path = os.path.join(static_avatars_dir, f"{user_id}{old_ext}")
+        if old_path != filepath and os.path.exists(old_path):
+            try:
+                os.remove(old_path)
+            except OSError:
+                pass
+
     with open(filepath, "wb") as f:
         f.write(contents)
 
     avatar_url = f"/static/avatars/{filename}"
-    
+
     user_result = await db.execute(select(User).where(User.id == user_id))
     current_user = user_result.scalars().first()
     if current_user:
         current_user.avatar_url = avatar_url
         await db.commit()
+    await cache.delete(f"user:{user_id}:profile")
 
     return {"avatar_url": avatar_url}
 
@@ -298,6 +349,11 @@ async def update_profile(
         username_clean = update.username.strip()
         if not USERNAME_REGEX.match(username_clean):
             raise HTTPException(status_code=400, detail="Invalid username format")
+        existing_res = await db.execute(
+            select(User.id).where(User.username == username_clean, User.id != user_id)
+        )
+        if existing_res.scalar_one_or_none() is not None:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Username is already taken")
         current_user.username = username_clean
 
     if update.avatar_url is not None:
@@ -375,6 +431,16 @@ async def delete_account(
             except Exception as av_err:
                 logger.error(f"Failed to remove avatar file '{static_avatar_path}': {av_err}")
 
+    # 7. Purge user's Redis & semantic cache entries
+    try:
+        await cache.delete_pattern(f"user:{user_id}:*")
+    except Exception as c_err:
+        logger.warning(f"Failed to purge Redis caches for deleted user {user_id}: {c_err}")
+    try:
+        await semantic_cache.invalidate_user(str(user_id))
+    except Exception as sc_err:
+        logger.warning(f"Failed to purge semantic cache for deleted user {user_id}: {sc_err}")
+
     return {"message": "Account and all associated data permanently deleted"}
 
 # ─── Settings Endpoints ───
@@ -414,6 +480,21 @@ async def update_settings(
     await db.refresh(current_user)
     await cache.delete(f"user:{user_id}:settings")
     return settings
+
+
+# ─── Semantic Cache Endpoints (v1.3) ───
+
+@router.get("/me/semantic-cache/stats")
+async def get_semantic_cache_stats(request: Request):
+    user_id = request.state.user_id
+    return await semantic_cache.get_stats(str(user_id))
+
+
+@router.delete("/me/semantic-cache")
+async def clear_semantic_cache(request: Request):
+    user_id = request.state.user_id
+    cleared = await semantic_cache.invalidate_user(str(user_id))
+    return {"cleared": cleared}
 
 # ─── Usage & Billing Endpoints ───
 

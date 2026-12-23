@@ -145,10 +145,10 @@ const OnboardingPage = () => {
     try {
       await apiClient.patch('/users/me/onboarding', { skip: true });
       await refreshUser();
-      navigate('/query', { state: { skippedOnboarding: true } });
+      navigate('/', { state: { skippedOnboarding: true } });
     } catch (err) {
       console.error('Failed to skip onboarding:', err);
-      navigate('/query');
+      navigate('/');
     } finally {
       setIsSubmitting(false);
     }
@@ -164,7 +164,7 @@ const OnboardingPage = () => {
   };
 
   const handleFinishOnboarding = () => {
-    navigate('/query', { state: { justOnboarded: true } });
+    navigate('/', { state: { justOnboarded: true } });
   };
 
   return (

@@ -103,8 +103,8 @@ const ProfileDropdown = ({ user, onLogout }) => {
         aria-label="Account Menu"
         title="Account Menu"
       >
-        {user?.avatar ? (
-          <img src={user.avatar} alt="User Avatar" className="profile-avatar-img" />
+        {user?.avatar_url || user?.avatar ? (
+          <img src={user.avatar_url || user.avatar} alt="User Avatar" className="profile-avatar-img" />
         ) : (
           <div className="profile-avatar-fallback">
             {initial}
@@ -120,8 +120,8 @@ const ProfileDropdown = ({ user, onLogout }) => {
         >
           <div className="profile-dropdown-header">
             <div className="profile-avatar-large">
-              {user?.avatar ? (
-                <img src={user.avatar} alt="User Avatar" />
+              {user?.avatar_url || user?.avatar ? (
+                <img src={user.avatar_url || user.avatar} alt="User Avatar" />
               ) : (
                 <span>{initial}</span>
               )}

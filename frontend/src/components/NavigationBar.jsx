@@ -23,7 +23,8 @@ const NavigationBar = ({
   const navigate = useNavigate();
   const [notifications, setNotifications] = useState([]);
   const [model, setModel] = useState(() => {
-    return currentModel || localStorage.getItem('lexis_selected_model') || 'gemini-1.5-flash';
+    const saved = currentModel || localStorage.getItem('lexis_selected_model') || 'gemini';
+    return saved === 'groq' ? 'groq' : 'gemini';
   });
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const alertsRef = useRef(null);
@@ -47,7 +48,7 @@ const NavigationBar = ({
   const fetchNotifications = async () => {
     try {
       const res = await apiClient.get('/notifications');
-      setNotifications((res.data || []).filter(n => !n.is_read));
+      setNotifications((res.data || []).filter(n => n.status !== 'read'));
     } catch (err) {
       console.log('Failed to fetch notifications:', err);
     }
@@ -69,7 +70,7 @@ const NavigationBar = ({
         setNotifications(prev => prev.filter(n => n.id !== id));
       },
       apiCall: async () => {
-        await apiClient.patch(`/notifications/${id}`, { is_read: true });
+        await apiClient.patch(`/notifications/${id}`, { status: 'read' });
       },
       rollbackFn: () => {
         setNotifications(previousNotifications);

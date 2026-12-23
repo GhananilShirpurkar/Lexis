@@ -218,11 +218,8 @@ async def get_workspace(
     db: AsyncSession = Depends(get_db)
 ):
     user_id = request.state.user_id
-    cache_key = f"workspace:{workspace_id}:meta"
-    cached = await cache.get(cache_key)
-    if cached:
-        return WorkspaceDetailResponse(**cached)
 
+    # Always verify ownership BEFORE returning cached workspace data to prevent IDOR
     result = await db.execute(
         select(Workspace).where(Workspace.id == workspace_id, Workspace.user_id == user_id)
     )
@@ -238,6 +235,11 @@ async def get_workspace(
                 }
             }
         )
+
+    cache_key = f"workspace:{workspace_id}:meta"
+    cached = await cache.get(cache_key)
+    if cached and str(cached.get("user_id")) == str(user_id):
+        return WorkspaceDetailResponse(**cached)
 
     detail = await _build_workspace_detail(workspace, db)
     await cache.set(cache_key, detail.model_dump(mode="json"), ttl=120)

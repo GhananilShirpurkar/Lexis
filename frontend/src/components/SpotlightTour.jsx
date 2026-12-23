@@ -15,12 +15,6 @@ const TOUR_STOPS = [
     placement: 'bottom'
   },
   {
-    target: '#nav-console',
-    title: 'Console',
-    content: 'Monitor system status, view real-time vector embeddings, and track API logs.',
-    placement: 'bottom'
-  },
-  {
     target: '#nav-settings',
     title: 'Settings',
     content: 'Customize your RAG parameters, select LLM models, and manage your API keys.',

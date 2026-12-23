@@ -39,6 +39,25 @@ class Settings(BaseSettings):
     # Local index storage path configuration
     STORAGE_INDICES_DIR: str = "storage/indices"
 
+    # Hybrid Retrieval & Re-ranking (v1.2)
+    HYBRID_SEARCH_ENABLED: bool = True
+    RETRIEVAL_MODE: str = "hybrid"  # "hybrid" | "dense" | "bm25"
+    DENSE_WEIGHT: float = 0.5
+    BM25_WEIGHT: float = 0.5
+    RRF_K: int = 60
+    RETRIEVAL_CANDIDATE_K: int = 15
+    RERANK_ENABLED: bool = True
+    RERANK_MODEL: str = "ms-marco-MiniLM-L-12-v2"
+    RERANK_CACHE_DIR: str = "storage/models/flashrank"
+    GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
+    GEMINI_EMBEDDING_DIM: int = 768
+
+    # Semantic Caching (v1.3)
+    SEMANTIC_CACHE_ENABLED: bool = True
+    SEMANTIC_CACHE_THRESHOLD: float = 0.92
+    SEMANTIC_CACHE_TTL_SECONDS: int = 3600
+    SEMANTIC_CACHE_MAX_ENTRIES_PER_SCOPE: int = 100
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

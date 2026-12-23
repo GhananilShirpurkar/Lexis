@@ -3,25 +3,18 @@ import { Cpu, ChevronDown, Check } from './icons';
 
 export const models = [
   {
-    id: 'gemini-1.5-flash',
+    id: 'gemini-2.5-flash',
     value: 'gemini',
-    name: 'Gemini 1.5 Flash',
-    description: 'Fast, cost-effective for most RAG queries',
-    tags: ['Fast', '128K context']
+    name: 'Gemini Flash',
+    description: 'Fast, high-accuracy synthesis with large context window',
+    tags: ['Fast', 'Large context']
   },
   {
-    id: 'gemini-1.5-pro',
-    value: 'gemini-pro',
-    name: 'Gemini 1.5 Pro',
-    description: 'Highest quality, complex document reasoning',
-    tags: ['Best quality', '2M context']
-  },
-  {
-    id: 'groq-llama-3',
+    id: 'groq-llama-3.3',
     value: 'groq',
-    name: 'Groq Llama 3',
-    description: 'Ultra-fast inference, open weights architecture',
-    tags: ['Fastest', '8K context']
+    name: 'Groq Llama 3.3',
+    description: 'Ultra-fast LPU inference, open weights architecture',
+    tags: ['Fastest', '70B']
   }
 ];
 

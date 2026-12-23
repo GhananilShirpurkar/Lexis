@@ -35,10 +35,37 @@ const SettingsPage = () => {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [saveStatus, setSaveStatus] = useState(null);
+  const [cacheStats, setCacheStats] = useState(null);
+  const [clearingCache, setClearingCache] = useState(false);
 
   useEffect(() => {
     fetchSettings();
+    fetchCacheStats();
   }, []);
+
+  const fetchCacheStats = async () => {
+    try {
+      const res = await apiClient.get('/users/me/semantic-cache/stats');
+      setCacheStats(res.data);
+    } catch (err) {
+      console.error('Failed to load semantic cache stats:', err);
+    }
+  };
+
+  const handleClearCache = async () => {
+    setClearingCache(true);
+    try {
+      const res = await apiClient.delete('/users/me/semantic-cache');
+      const cleared = res.data?.cleared ?? 0;
+      setSaveStatus({ type: 'success', message: `Cleared ${cleared} cached response${cleared === 1 ? '' : 's'}` });
+      setTimeout(() => setSaveStatus(null), 3000);
+      await fetchCacheStats();
+    } catch (err) {
+      setSaveStatus({ type: 'error', message: 'Failed to clear semantic cache' });
+    } finally {
+      setClearingCache(false);
+    }
+  };
 
   const fetchSettings = async () => {
     try {
@@ -54,7 +81,14 @@ const SettingsPage = () => {
         citation_mode: loaded.citation_mode || loaded.citationMode || 'inline',
         chunk_size: loaded.chunk_size || loaded.chunkSize || 512,
         chunk_overlap: loaded.chunk_overlap ?? loaded.chunkOverlap ?? 128,
-        embedding_model: loaded.embedding_model || loaded.embeddingModel || 'text-embedding-3-small',
+        embedding_model: loaded.embedding_model || loaded.embeddingModel || 'gemini-embedding-001',
+        retrieval_mode: loaded.retrieval_mode || 'hybrid',
+        dense_weight: loaded.dense_weight ?? 0.5,
+        bm25_weight: loaded.bm25_weight ?? 0.5,
+        rerank_enabled: loaded.rerank_enabled ?? true,
+        candidate_k: loaded.candidate_k ?? 15,
+        semantic_cache_enabled: loaded.semantic_cache_enabled ?? true,
+        semantic_cache_threshold: loaded.semantic_cache_threshold ?? 0.92,
         auto_index: loaded.auto_index ?? loaded.autoIndex ?? true,
         email_notifications: loaded.email_notifications ?? loaded.emailNotifications ?? true,
         theme: loaded.theme || 'system',
@@ -75,7 +109,14 @@ const SettingsPage = () => {
         citation_mode: 'inline',
         chunk_size: 512,
         chunk_overlap: 128,
-        embedding_model: 'text-embedding-3-small',
+        embedding_model: 'gemini-embedding-001',
+        retrieval_mode: 'hybrid',
+        dense_weight: 0.5,
+        bm25_weight: 0.5,
+        rerank_enabled: true,
+        candidate_k: 15,
+        semantic_cache_enabled: true,
+        semantic_cache_threshold: 0.92,
         auto_index: true,
         email_notifications: true,
         theme: 'system',
@@ -513,13 +554,153 @@ const SettingsPage = () => {
                   />
                 </div>
 
+                {/* Hybrid Retrieval Mode (v1.2) */}
+                <div className="settings-field-group">
+                  <label className="field-label">Retrieval Mode</label>
+                  <span className="field-help-text">Fuse dense semantic vectors with sparse BM25 keyword matching via Reciprocal Rank Fusion (RRF).</span>
+                  <div className="segmented-control-bar">
+                    {[
+                      { id: 'hybrid', label: 'Hybrid (Vector + BM25)' },
+                      { id: 'dense', label: 'Dense Vector Only' },
+                      { id: 'bm25', label: 'BM25 Keyword Only' }
+                    ].map(opt => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className={`segmented-btn ${settings.retrieval_mode === opt.id ? 'active' : ''}`}
+                        onClick={() => updateSetting('retrieval_mode', opt.id)}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Dense vs BM25 Fusion Balance */}
+                {settings.retrieval_mode === 'hybrid' && (
+                  <div className="settings-field-group">
+                    <div className="field-header flex-between">
+                      <div>
+                        <label className="field-label">Fusion Balance (Dense vs BM25)</label>
+                        <span className="field-help-text">Shift weight toward exact keyword/acronym matching (BM25) or semantic similarity (Dense).</span>
+                      </div>
+                      <span className="value-badge">
+                        {Math.round((settings.dense_weight ?? 0.5) * 100)}% Dense / {Math.round((settings.bm25_weight ?? 0.5) * 100)}% BM25
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min="0"
+                      max="1"
+                      step="0.1"
+                      className="custom-range-slider"
+                      value={settings.dense_weight ?? 0.5}
+                      onChange={e => {
+                        const denseVal = parseFloat(e.target.value);
+                        const bm25Val = Math.round((1 - denseVal) * 10) / 10;
+                        setSettings(prev => ({ ...prev, dense_weight: denseVal, bm25_weight: bm25Val }));
+                      }}
+                    />
+                    <div className="slider-labels flex-between">
+                      <span>Keyword Heavy (BM25)</span>
+                      <span>Balanced (50/50)</span>
+                      <span>Semantic Heavy (Dense)</span>
+                    </div>
+                  </div>
+                )}
+
+                {/* Candidate Pool Size */}
+                <div className="settings-field-group">
+                  <div className="field-header flex-between">
+                    <div>
+                      <label className="field-label">Fusion Candidate Pool</label>
+                      <span className="field-help-text">Number of candidate chunks retrieved per branch before RRF fusion and cross-encoder re-ranking.</span>
+                    </div>
+                    <span className="value-badge">Top {settings.candidate_k ?? 15} candidates</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="5"
+                    max="40"
+                    step="5"
+                    className="custom-range-slider"
+                    value={settings.candidate_k ?? 15}
+                    onChange={e => updateSetting('candidate_k', parseInt(e.target.value))}
+                  />
+                </div>
+
+                {/* Cross-Encoder Re-Ranking Toggle */}
+                <div className="settings-field-group">
+                  <ToggleField
+                    label="Cross-Encoder Re-Ranking (FlashRank)"
+                    hint="Re-scores fused candidates with the ms-marco-MiniLM-L-12-v2 ONNX cross-encoder for higher precision."
+                    checked={settings.rerank_enabled ?? true}
+                    onChange={v => updateSetting('rerank_enabled', v)}
+                  />
+                </div>
+
+                {/* Semantic Caching (v1.3) */}
+                <div className="settings-field-group">
+                  <ToggleField
+                    label="Semantic Response Caching (Redis)"
+                    hint="Reuses answers for exact or semantically similar questions via Redis vector cosine similarity. Bypassed automatically when Web Search is active."
+                    checked={settings.semantic_cache_enabled ?? true}
+                    onChange={v => updateSetting('semantic_cache_enabled', v)}
+                  />
+                </div>
+
+                {(settings.semantic_cache_enabled ?? true) && (
+                  <div className="settings-field-group">
+                    <div className="field-header flex-between">
+                      <div>
+                        <label className="field-label">Semantic Match Threshold</label>
+                        <span className="field-help-text">Higher values require closer paraphrases to trigger a cache hit.</span>
+                      </div>
+                      <span className="value-badge">{Math.round((settings.semantic_cache_threshold ?? 0.92) * 100)}% cosine similarity</span>
+                    </div>
+                    <input
+                      type="range"
+                      min="0.80"
+                      max="0.99"
+                      step="0.01"
+                      className="custom-range-slider"
+                      value={settings.semantic_cache_threshold ?? 0.92}
+                      onChange={e => updateSetting('semantic_cache_threshold', parseFloat(e.target.value))}
+                    />
+                    <div className="slider-labels flex-between">
+                      <span>Broader Reuse (80%)</span>
+                      <span>Balanced (92%)</span>
+                      <span>Strict (99%)</span>
+                    </div>
+
+                    {cacheStats && (
+                      <div className="flex-between" style={{ marginTop: '12px', padding: '12px 14px', borderRadius: '10px', border: '1px solid var(--color-hairline)', backgroundColor: 'var(--color-canvas-soft)', gap: '12px', flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', gap: '16px', flexWrap: 'wrap', fontSize: '12px', color: 'var(--color-body)' }}>
+                          <span>Hit Rate: <strong>{Math.round((cacheStats.hit_rate || 0) * 100)}%</strong></span>
+                          <span>Hits: <strong>{cacheStats.total_hits || 0}</strong> ({cacheStats.exact_hits || 0} exact / {cacheStats.semantic_hits || 0} semantic)</span>
+                          <span>Cached: <strong>{cacheStats.cached_entries || 0}</strong></span>
+                          <span>Status: <strong>{cacheStats.redis_connected ? 'Redis Connected' : 'Redis Offline'}</strong></span>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn outline-btn btn-sm"
+                          onClick={handleClearCache}
+                          disabled={clearingCache || !cacheStats.redis_connected}
+                        >
+                          {clearingCache ? 'Clearing...' : 'Clear Cache'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {/* Embedding Model */}
                 <div className="settings-field-group">
                   <label className="field-label">Search Index Precision</label>
                   <div className="segmented-control-bar">
                     {[
-                      { id: 'text-embedding-3-small', label: 'Standard Search Index (Fast)' },
-                      { id: 'text-embedding-3-large', label: 'High-Precision Index (Dense Text)' }
+                      { id: 'gemini-embedding-001', label: 'Gemini Embedding 001 (768d)' },
+                      { id: 'text-embedding-004', label: 'Text Embedding 004 (Fallback)' }
                     ].map(model => (
                       <button
                         key={model.id}

@@ -3,12 +3,21 @@ import tempfile
 import shutil
 import uuid
 from typing import AsyncGenerator
+from contextvars import ContextVar
 from sqlalchemy.ext.asyncio import AsyncSession
 from llama_index.core import VectorStoreIndex, SimpleDirectoryReader, Settings
 from llama_index.core.llms.mock import MockLLM
 from llama_index.core.embeddings import MockEmbedding
 from llama_index.core.node_parser import SentenceSplitter
 from app.config import settings
+from app.rag.hybrid import (
+    get_embed_model,
+    get_embed_metadata,
+    write_retrieval_meta,
+    hybrid_retrieve,
+    rerank_nodes,
+)
+from app.rag.semantic_cache import semantic_cache
 from app.rag.text_utils import sanitize_text
 from app.storage.r2_client import delete_file, get_r2_client
 import logging
@@ -16,6 +25,121 @@ from google import genai
 from groq import Groq
 
 logger = logging.getLogger(__name__)
+
+# Async-task-local retrieval telemetry populated by retrieve_context()
+_last_retrieval_meta: ContextVar[dict | None] = ContextVar("_last_retrieval_meta", default=None)
+_active_retrieval_config: ContextVar[dict | None] = ContextVar("_active_retrieval_config", default=None)
+
+
+def _aggregate_retrieval_meta(meta_list: list[dict], cross_doc_reranked: bool) -> dict | None:
+    """Aggregates per-document retrieval telemetry for unified/workspace queries."""
+    if not meta_list:
+        return None
+    modes = {m.get("mode") for m in meta_list if m.get("mode")}
+    mode = next(iter(modes)) if len(modes) == 1 else "hybrid"
+    return {
+        "mode": mode,
+        "docs_searched": len(meta_list),
+        "dense_count": sum(m.get("dense_count", 0) for m in meta_list),
+        "bm25_count": sum(m.get("bm25_count", 0) for m in meta_list),
+        "reranked": cross_doc_reranked or any(m.get("reranked") for m in meta_list),
+        "cross_doc_reranked": cross_doc_reranked,
+    }
+
+
+def _semantic_cache_opts(retrieval_config: dict | None) -> tuple[bool, float | None, str]:
+    cfg = retrieval_config or {}
+    enabled = bool(cfg.get("semantic_cache_enabled", settings.SEMANTIC_CACHE_ENABLED))
+    threshold = cfg.get("semantic_cache_threshold")
+    mode = str(cfg.get("retrieval_mode") or settings.RETRIEVAL_MODE or "hybrid")
+    return enabled, threshold, mode
+
+
+async def _serve_semantic_cache_hit(
+    db: AsyncSession,
+    chat_obj,
+    chat_id: uuid.UUID,
+    user_id: uuid.UUID,
+    doc_id: uuid.UUID | None,
+    user_message: str,
+    provider: str,
+    hit: dict,
+):
+    """Persists a cached response + citations to DB and emits SSE token + done events."""
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    from app.models.citation import Citation
+    from app.models.message import Message
+
+    response_text = hit["response"]
+    citations_data = hit.get("citations") or []
+    now_time = datetime.now(timezone.utc)
+
+    user_msg = Message(
+        id=uuid.uuid4(),
+        chat_id=chat_id,
+        user_id=user_id,
+        role="user",
+        content=user_message,
+        provider=None,
+        doc_id=doc_id,
+        created_at=now_time - timedelta(milliseconds=50),
+    )
+    assistant_msg = Message(
+        id=uuid.uuid4(),
+        chat_id=chat_id,
+        user_id=user_id,
+        role="assistant",
+        content=response_text,
+        provider=provider,
+        doc_id=doc_id,
+        created_at=now_time,
+    )
+    db.add(user_msg)
+    db.add(assistant_msg)
+    await db.flush()
+
+    if citations_data:
+        citation_values = [
+            {
+                "id": uuid.uuid4(),
+                "message_id": assistant_msg.id,
+                "document_id": uuid.UUID(c["document_id"]),
+                "excerpt": sanitize_text(c["excerpt"]),
+                "page_number": c.get("page_number"),
+            }
+            for c in citations_data
+            if c.get("document_id")
+        ]
+        if citation_values:
+            from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+            for i in range(0, len(citation_values), 500):
+                await db.execute(pg_insert(Citation).values(citation_values[i : i + 500]))
+
+    if chat_obj is not None:
+        chat_obj.last_provider = provider
+    await db.commit()
+    try:
+        from app.cache import cache
+
+        await cache.delete_pattern(f"chat:{chat_id}:messages:*")
+        await cache.delete(f"chat:{chat_id}:meta")
+        await cache.delete_pattern(f"user:{user_id}:chats:*")
+    except Exception:
+        pass
+
+    yield f"data: {json.dumps({'type': 'token', 'content': response_text})}\n\n"
+    done_payload = {
+        "type": "done",
+        "citations": citations_data,
+        "message_id": str(assistant_msg.id),
+        "cache": hit["cache"],
+    }
+    if hit.get("retrieval"):
+        done_payload["retrieval"] = hit["retrieval"]
+    yield f"data: {json.dumps(done_payload)}\n\n"
 
 SUMMARIZATION_PROMPT = (
     "You are an expert summarizer. Summarize the following document.\n"
@@ -160,9 +284,15 @@ def index_document(
         if not full_text:
             raise ValueError("EMPTY_DOCUMENT")
 
-        # Build index with SentenceSplitter
+        # Build index with SentenceSplitter and active embedding model (Gemini or Mock)
+        embed_model = get_embed_model()
+        embed_meta = get_embed_metadata()
         splitter = SentenceSplitter()
-        index = VectorStoreIndex.from_documents(documents, transformations=[splitter])
+        index = VectorStoreIndex.from_documents(
+            documents,
+            transformations=[splitter],
+            embed_model=embed_model,
+        )
 
         # Serialize index locally under storage/indices/{user_id}/{doc_id}
         persist_dir = os.path.join(settings.STORAGE_INDICES_DIR, str(user_id), str(doc_id))
@@ -170,6 +300,7 @@ def index_document(
             shutil.rmtree(persist_dir)
         os.makedirs(persist_dir, exist_ok=True)
         index.storage_context.persist(persist_dir=persist_dir)
+        write_retrieval_meta(persist_dir, embed_meta)
 
         # Backup index files to Tigris/S3
         try:
@@ -251,15 +382,28 @@ def retrieve_context(user_id: str, doc_id: str, query: str, top_k: int = 5) -> l
             logger.warning(f"Failed to restore index from S3 for {user_id}/{doc_id}: {err}")
             raise FileNotFoundError(f"Index directory {persist_dir} does not exist")
     
+    embed_model = get_embed_model()
     storage_context = StorageContext.from_defaults(persist_dir=persist_dir)
-    index = load_index_from_storage(storage_context)
-    
-    retriever = index.as_retriever(similarity_top_k=top_k)
-    nodes = retriever.retrieve(query)
-    
+    index = load_index_from_storage(storage_context, embed_model=embed_model)
+
+    cfg = _active_retrieval_config.get() or {}
+    nodes, meta = hybrid_retrieve(
+        index=index,
+        query=query,
+        top_k=top_k,
+        persist_dir=persist_dir,
+        mode=cfg.get("retrieval_mode"),
+        dense_weight=cfg.get("dense_weight"),
+        sparse_weight=cfg.get("bm25_weight"),
+        rrf_k=cfg.get("rrf_k"),
+        candidate_k=cfg.get("candidate_k"),
+        rerank_enabled=cfg.get("rerank_enabled"),
+    )
+    _last_retrieval_meta.set(meta)
+
     if not nodes:
         raise ValueError("NO_CONTENT_RETRIEVED")
-        
+
     return nodes
 
 
@@ -377,7 +521,8 @@ async def query(
     user_message: str,
     provider: str,
     db: AsyncSession,
-    web_search_enabled: bool = False
+    web_search_enabled: bool = False,
+    retrieval_config: dict | None = None
 ) -> AsyncGenerator[str, None]:
     """
     Executes a RAG query pipeline:
@@ -412,11 +557,43 @@ async def query(
         yield f"data: {json.dumps({'type': 'error', 'code': 'NO_DOCUMENT_ASSOCIATED', 'message': 'No document is associated with this chat'})}\n\n"
         return
 
-    # 2. Retrieve document chunks (if a document is attached)
+    # 1.5. Semantic cache lookup (bypassed for web search queries or doc-less chats)
+    sc_enabled, sc_threshold, sc_mode = _semantic_cache_opts(retrieval_config)
+    cached_query_vec = None
+    if chat.current_doc_id and not web_search_enabled and sc_enabled:
+        hit, cached_query_vec = await semantic_cache.lookup(
+            user_id=str(chat.user_id),
+            scope_type="doc",
+            scope_ids=[str(chat.current_doc_id)],
+            query=user_message,
+            provider=provider,
+            retrieval_mode=sc_mode,
+            threshold=sc_threshold,
+            enabled=sc_enabled,
+        )
+        if hit is not None:
+            async for event in _serve_semantic_cache_hit(
+                db=db,
+                chat_obj=chat,
+                chat_id=chat.id,
+                user_id=chat.user_id,
+                doc_id=chat.current_doc_id,
+                user_message=user_message,
+                provider=provider,
+                hit=hit,
+            ):
+                yield event
+            return
+
+    # 2. Retrieve document chunks via Hybrid Retrieval (if a document is attached)
     nodes = None
+    retrieval_meta = None
     if chat.current_doc_id:
+        cfg_token = _active_retrieval_config.set(retrieval_config)
+        _last_retrieval_meta.set(None)
         try:
             nodes = retrieve_context(chat.user_id, chat.current_doc_id, user_message, top_k=5)
+            retrieval_meta = _last_retrieval_meta.get()
         except ValueError as val_err:
             if str(val_err) == "NO_CONTENT_RETRIEVED":
                 nodes = None  # No doc results — acceptable
@@ -435,6 +612,8 @@ async def query(
             else:
                 logger.warning(f"Document retrieval failed but web search enabled, continuing: {exc}")
                 nodes = None
+        finally:
+            _active_retrieval_config.reset(cfg_token)
 
     # 3. Run web search if enabled
     web_results = []
@@ -596,16 +775,35 @@ async def query(
         await db.rollback()
         raise
 
+    # 7.5. Populate semantic cache on doc-grounded non-web misses
+    if chat.current_doc_id and not web_search_enabled and sc_enabled and full_response:
+        await semantic_cache.store(
+            user_id=str(chat.user_id),
+            scope_type="doc",
+            scope_ids=[str(chat.current_doc_id)],
+            query=user_message,
+            response=full_response,
+            citations=grouped_citations_data,
+            provider=provider,
+            retrieval_mode=sc_mode,
+            retrieval_meta=retrieval_meta,
+            query_vector=cached_query_vec,
+            enabled=sc_enabled,
+        )
+
     # 8. Yield done chunk with citations AND web_sources AFTER commit is guaranteed
     done_payload = {
         'type': 'done',
         'citations': grouped_citations_data,
-        'message_id': str(assistant_msg.id)
+        'message_id': str(assistant_msg.id),
+        'cache': {'hit': False},
     }
     if web_sources_data:
         done_payload['web_sources'] = web_sources_data
     if system_warning:
         done_payload['system_warning'] = system_warning
+    if retrieval_meta:
+        done_payload['retrieval'] = retrieval_meta
     yield f"data: {json.dumps(done_payload)}\n\n"
 
 
@@ -613,7 +811,8 @@ async def query_unified(
     project_id: str | uuid.UUID,
     user_message: str,
     provider: str,
-    db: AsyncSession
+    db: AsyncSession,
+    retrieval_config: dict | None = None
 ) -> AsyncGenerator[str, None]:
     """
     Executes a RAG query pipeline across all documents in a project's member chats:
@@ -682,25 +881,63 @@ async def query_unified(
         yield f"data: {json.dumps({'type': 'error', 'code': 'NO_CONTENT_RETRIEVED', 'message': 'No active or unexpired documents in project'})}\n\n"
         return
 
-    # 3. Retrieve and merge chunks (up to 5 per document, then merge and take top 5)
-    all_nodes = []
-    for doc in active_docs:
-        try:
-            nodes = retrieve_context(project.user_id, doc.id, user_message, top_k=5)
-            for node in nodes:
-                # Enrich node metadata so we can associate citation to the correct document
-                node.node.metadata["document_id"] = str(doc.id)
-                node.node.metadata["file_name"] = doc.filename
-            all_nodes.extend(nodes)
-        except ValueError as val_err:
-            if str(val_err) == "NO_CONTENT_RETRIEVED":
-                continue
-            else:
-                yield f"data: {json.dumps({'type': 'error', 'code': 'RETRIEVAL_ERROR', 'message': str(val_err)})}\n\n"
-                return
-        except Exception as exc:
-            yield f"data: {json.dumps({'type': 'error', 'code': 'RETRIEVAL_ERROR', 'message': str(exc)})}\n\n"
+    # 2.5. Semantic cache lookup across active project document IDs
+    sc_enabled, sc_threshold, sc_mode = _semantic_cache_opts(retrieval_config)
+    project_scope_ids = [str(d.id) for d in active_docs]
+    cached_query_vec = None
+    if sc_enabled:
+        hit, cached_query_vec = await semantic_cache.lookup(
+            user_id=str(project.user_id),
+            scope_type="project",
+            scope_ids=project_scope_ids,
+            query=user_message,
+            provider=provider,
+            retrieval_mode=sc_mode,
+            threshold=sc_threshold,
+            enabled=sc_enabled,
+        )
+        if hit is not None:
+            async for event in _serve_semantic_cache_hit(
+                db=db,
+                chat_obj=unified_chat,
+                chat_id=unified_chat.id,
+                user_id=unified_chat.user_id,
+                doc_id=None,
+                user_message=user_message,
+                provider=provider,
+                hit=hit,
+            ):
+                yield event
             return
+
+    # 3. Retrieve and merge chunks via Hybrid Retrieval (up to 5 per document, then deduplicate & cross-doc rerank)
+    all_nodes = []
+    retrieval_meta_list = []
+    cfg_token = _active_retrieval_config.set(retrieval_config)
+    try:
+        for doc in active_docs:
+            _last_retrieval_meta.set(None)
+            try:
+                nodes = retrieve_context(project.user_id, doc.id, user_message, top_k=5)
+                doc_meta = _last_retrieval_meta.get()
+                if doc_meta:
+                    retrieval_meta_list.append(doc_meta)
+                for node in nodes:
+                    # Enrich node metadata so we can associate citation to the correct document
+                    node.node.metadata["document_id"] = str(doc.id)
+                    node.node.metadata["file_name"] = doc.filename
+                all_nodes.extend(nodes)
+            except ValueError as val_err:
+                if str(val_err) == "NO_CONTENT_RETRIEVED":
+                    continue
+                else:
+                    yield f"data: {json.dumps({'type': 'error', 'code': 'RETRIEVAL_ERROR', 'message': str(val_err)})}\n\n"
+                    return
+            except Exception as exc:
+                yield f"data: {json.dumps({'type': 'error', 'code': 'RETRIEVAL_ERROR', 'message': str(exc)})}\n\n"
+                return
+    finally:
+        _active_retrieval_config.reset(cfg_token)
 
     # Deduplicate nodes by text to prevent identical chunks from different files or sections
     seen_texts = set()
@@ -711,9 +948,16 @@ async def query_unified(
             seen_texts.add(text_content)
             unique_nodes.append(node)
 
-    # Sort by score descending and take top 5 overall
+    # Sort by score descending, then cross-document cross-encoder rerank to top 5
     unique_nodes.sort(key=lambda x: x.score or 0.0, reverse=True)
-    top_nodes = unique_nodes[:5]
+    rerank_flag = (retrieval_config or {}).get("rerank_enabled")
+    top_nodes, cross_doc_reranked = rerank_nodes(
+        query=user_message,
+        nodes=unique_nodes,
+        top_k=5,
+        enabled=rerank_flag,
+    )
+    unified_retrieval_meta = _aggregate_retrieval_meta(retrieval_meta_list, cross_doc_reranked)
 
     if not top_nodes:
         yield f"data: {json.dumps({'type': 'error', 'code': 'NO_CONTENT_RETRIEVED', 'message': 'No relevant context found'})}\n\n"
@@ -843,12 +1087,31 @@ async def query_unified(
         await db.rollback()
         raise
 
+    # 7.5. Populate semantic cache for project unified queries
+    if sc_enabled and full_response:
+        await semantic_cache.store(
+            user_id=str(project.user_id),
+            scope_type="project",
+            scope_ids=project_scope_ids,
+            query=user_message,
+            response=full_response,
+            citations=grouped_citations_data,
+            provider=provider,
+            retrieval_mode=sc_mode,
+            retrieval_meta=unified_retrieval_meta,
+            query_vector=cached_query_vec,
+            enabled=sc_enabled,
+        )
+
     # 8. Yield done chunk with citations AFTER commit is guaranteed
     done_payload = {
         'type': 'done',
         'citations': grouped_citations_data,
-        'message_id': str(assistant_msg.id)
+        'message_id': str(assistant_msg.id),
+        'cache': {'hit': False},
     }
+    if unified_retrieval_meta:
+        done_payload['retrieval'] = unified_retrieval_meta
     yield f"data: {json.dumps(done_payload)}\n\n"
 
 
@@ -857,7 +1120,8 @@ async def query_workspace(
     workspace_chat_id: str | uuid.UUID,
     user_message: str,
     provider: str,
-    db: AsyncSession
+    db: AsyncSession,
+    retrieval_config: dict | None = None
 ) -> AsyncGenerator[str, None]:
     """
     Executes a workspace-scoped RAG query pipeline:
@@ -914,33 +1178,76 @@ async def query_workspace(
             if doc.status != "expired" and (exp is None or exp > now_utc):
                 active_docs.append(doc)
 
-    # 4. Parallel document retrieval via asyncio
+    # 3.5. Semantic cache lookup (only for doc-backed workspace queries; skip when no docs)
+    sc_enabled, sc_threshold, sc_mode = _semantic_cache_opts(retrieval_config)
+    ws_scope_ids = [str(d.id) for d in active_docs]
+    cached_query_vec = None
+    if ws_scope_ids and sc_enabled:
+        hit, cached_query_vec = await semantic_cache.lookup(
+            user_id=str(workspace.user_id),
+            scope_type="workspace",
+            scope_ids=ws_scope_ids,
+            query=user_message,
+            provider=provider,
+            retrieval_mode=sc_mode,
+            threshold=sc_threshold,
+            enabled=sc_enabled,
+        )
+        if hit is not None:
+            ws_chat_res = await db.execute(select(Chat).where(Chat.id == workspace_chat_id))
+            ws_chat_obj = ws_chat_res.scalars().first()
+            async for event in _serve_semantic_cache_hit(
+                db=db,
+                chat_obj=ws_chat_obj,
+                chat_id=workspace_chat_id,
+                user_id=workspace.user_id,
+                doc_id=None,
+                user_message=user_message,
+                provider=provider,
+                hit=hit,
+            ):
+                yield event
+            return
+
+    # 4. Parallel document retrieval via asyncio (each doc runs hybrid retrieval)
     all_nodes = []
+    ws_meta_list = []
     if active_docs:
         async def _retrieve_doc(doc):
             try:
                 import asyncio as _aio
-                loop = _aio.get_event_loop()
-                nodes = await loop.run_in_executor(
-                    None, retrieve_context, workspace.user_id, doc.id, user_message, 5
-                )
-                for node in nodes:
-                    node.node.metadata["document_id"] = str(doc.id)
-                    node.node.metadata["file_name"] = doc.filename
-                    node.node.metadata["source_chat"] = chat_doc_map.get(str(doc.id), "Unknown Chat")
-                return nodes
-            except ValueError as ve:
-                if str(ve) == "NO_CONTENT_RETRIEVED":
-                    return []
-                return []
+                cfg_tok = _active_retrieval_config.set(retrieval_config)
+                _last_retrieval_meta.set(None)
+                try:
+                    def _run():
+                        inner_tok = _active_retrieval_config.set(retrieval_config)
+                        _last_retrieval_meta.set(None)
+                        try:
+                            n = retrieve_context(workspace.user_id, doc.id, user_message, top_k=5)
+                            return n, _last_retrieval_meta.get()
+                        finally:
+                            _active_retrieval_config.reset(inner_tok)
+
+                    nodes, doc_meta = await _aio.to_thread(_run)
+                    for node in nodes:
+                        node.node.metadata["document_id"] = str(doc.id)
+                        node.node.metadata["file_name"] = doc.filename
+                        node.node.metadata["source_chat"] = chat_doc_map.get(str(doc.id), "Unknown Chat")
+                    return nodes, doc_meta
+                finally:
+                    _active_retrieval_config.reset(cfg_tok)
+            except ValueError:
+                return [], None
             except Exception:
-                return []
+                return [], None
 
         results = await asyncio.gather(*[_retrieve_doc(doc) for doc in active_docs])
-        for node_list in results:
+        for node_list, doc_meta in results:
             all_nodes.extend(node_list)
+            if doc_meta:
+                ws_meta_list.append(doc_meta)
 
-    # Deduplicate and rank
+    # Deduplicate and cross-document cross-encoder rerank
     seen_texts = set()
     unique_nodes = []
     for node in all_nodes:
@@ -949,7 +1256,14 @@ async def query_workspace(
             seen_texts.add(text_content)
             unique_nodes.append(node)
     unique_nodes.sort(key=lambda x: x.score or 0.0, reverse=True)
-    top_nodes = unique_nodes[:8]
+    ws_rerank_flag = (retrieval_config or {}).get("rerank_enabled")
+    top_nodes, ws_cross_doc_reranked = rerank_nodes(
+        query=user_message,
+        nodes=unique_nodes,
+        top_k=8,
+        enabled=ws_rerank_flag,
+    )
+    workspace_retrieval_meta = _aggregate_retrieval_meta(ws_meta_list, ws_cross_doc_reranked)
 
     # 5. Fetch recent chat history window (last 10 messages per chat)
     history_context = ""
@@ -1142,10 +1456,29 @@ async def query_workspace(
         await db.rollback()
         raise
 
+    # 9.5. Populate semantic cache for doc-backed workspace queries
+    if ws_scope_ids and sc_enabled and full_response:
+        await semantic_cache.store(
+            user_id=str(workspace.user_id),
+            scope_type="workspace",
+            scope_ids=ws_scope_ids,
+            query=user_message,
+            response=full_response,
+            citations=grouped_citations_data,
+            provider=provider,
+            retrieval_mode=sc_mode,
+            retrieval_meta=workspace_retrieval_meta,
+            query_vector=cached_query_vec,
+            enabled=sc_enabled,
+        )
+
     # 10. Yield done event with citations
     done_payload = {
         'type': 'done',
         'citations': grouped_citations_data,
-        'message_id': str(assistant_msg.id)
+        'message_id': str(assistant_msg.id),
+        'cache': {'hit': False},
     }
+    if workspace_retrieval_meta:
+        done_payload['retrieval'] = workspace_retrieval_meta
     yield f"data: {json.dumps(done_payload)}\n\n"

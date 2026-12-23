@@ -453,7 +453,7 @@ const ProfilePage = () => {
                   Upgrade to <strong>Pro</strong> for 100 docs, 5GB storage, and Gemini 1.5 Pro synthesis.
                 </span>
               </div>
-              <Link to="/settings" className="btn outline-btn btn-sm" style={{ whiteSpace: 'nowrap' }}>
+              <Link to="/billing" className="btn outline-btn btn-sm" style={{ whiteSpace: 'nowrap' }}>
                 <span>View Plans</span>
               </Link>
             </div>
@@ -516,7 +516,7 @@ const ProfilePage = () => {
                   <span>Inference Engine</span>
                 </span>
                 <span className="telemetry-value" style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--color-accent-sunset)' }}>
-                  Gemini 1.5 Flash
+                  Gemini / Groq
                 </span>
               </div>
             </div>

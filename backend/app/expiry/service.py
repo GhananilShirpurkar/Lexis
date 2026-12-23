@@ -1,5 +1,6 @@
 import os
 import shutil
+import uuid
 import logging
 from datetime import datetime, timezone, timedelta
 from sqlalchemy import select, and_, func
@@ -9,7 +10,8 @@ from app.config import settings
 from app.db.session import AsyncSessionLocal
 from app.models.document import Document
 from app.models.notification import Notification
-from app.storage.r2_client import delete_file
+from app.storage.r2_client import delete_file, delete_prefix
+from app.rag.semantic_cache import semantic_cache
 
 logger = logging.getLogger(__name__)
 
@@ -33,11 +35,15 @@ async def check_document_expirations(db: AsyncSession) -> None:
     for doc in expired_docs:
         logger.info(f"Expiring document: {doc.filename} (ID: {doc.id}) for user {doc.user_id}")
         
-        # 1. Clean up S3/Tigris storage
+        # 1. Clean up S3/Tigris storage (original file + vector index backup)
         try:
             delete_file(doc.r2_key)
         except Exception as e:
             logger.error(f"Failed to delete S3 file for expired doc {doc.id}: {e}")
+        try:
+            delete_prefix(f"indices/{doc.user_id}/{doc.id}/")
+        except Exception as e:
+            logger.error(f"Failed to delete S3 index backup for expired doc {doc.id}: {e}")
 
         # 2. Clean up local persistent index files
         persist_dir = os.path.join(settings.STORAGE_INDICES_DIR, str(doc.user_id), str(doc.id))
@@ -50,6 +56,12 @@ async def check_document_expirations(db: AsyncSession) -> None:
         # 3. Update database record status
         doc.status = "expired"
         db.add(doc)
+
+        # 4. Invalidate semantic cache entries referencing expired doc
+        try:
+            await semantic_cache.invalidate_document(str(doc.id))
+        except Exception as e:
+            logger.warning(f"Failed to invalidate semantic cache for expired doc {doc.id}: {e}")
 
     if expired_docs:
         await db.commit()

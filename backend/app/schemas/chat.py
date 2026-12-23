@@ -70,6 +70,9 @@ class ChatResponse(ChatBase):
     id: uuid.UUID
     user_id: uuid.UUID
     last_provider: str | None = None
+    is_unified: bool = False
+    is_workspace_chat: bool = False
+    project_id: uuid.UUID | None = None
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)

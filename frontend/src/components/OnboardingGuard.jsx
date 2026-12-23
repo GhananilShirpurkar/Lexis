@@ -18,7 +18,7 @@ const OnboardingGuard = ({ children }) => {
   }
 
   if (!user) {
-    return <Navigate to="/login" replace state={{ from: location }} />;
+    return <Navigate to="/auth" replace state={{ from: location }} />;
   }
 
   const isOnboardingRoute = location.pathname === '/onboarding';
@@ -29,9 +29,9 @@ const OnboardingGuard = ({ children }) => {
   }
 
   if (user.onboarding_completed && isOnboardingRoute) {
-    // If completed and navigated directly to /onboarding without state, redirect to query
+    // If completed and navigated directly to /onboarding without state, redirect to home workspace
     if (!location.state?.forceResume) {
-      return <Navigate to="/query" replace />;
+      return <Navigate to="/" replace />;
     }
   }
 

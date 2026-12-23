@@ -73,38 +73,22 @@ async def init_db():
         return
 
     from sqlalchemy import text
+    from app.config import settings
     from app.db.base_class import Base
     from app.db.session import engine, AsyncSessionLocal
     from app.db.migrate_onboarding import run_onboarding_migration
-    
-    needs_reset = False
-    # 1. Perform checking using a separate connection context
+
+    if settings.JWT_SECRET == "development_secret_key_to_be_replaced_in_production_environments":
+        print("[SECURITY WARNING] Default development JWT_SECRET is active. Set a strong JWT_SECRET in production.")
+
+    # 1. Safe, non-destructive table creation and additive schema alignment (never drop_all!)
     try:
-        async with engine.connect() as conn:
-            # Check users, chats, invoices, and new onboarding columns
-            await conn.execute(text("SELECT hashed_password, display_name, plan, settings, username, avatar_url, role, onboarding_completed, onboarding_skipped_at FROM users LIMIT 1"))
-            await conn.execute(text("SELECT is_unified, is_workspace_chat, user_edited_title, generated_title, generated_summary, summary_status FROM chats LIMIT 1"))
-            await conn.execute(text("SELECT id FROM invoices LIMIT 1"))
-            await conn.execute(text("SELECT id FROM workspaces LIMIT 1"))
-            await conn.execute(text("SELECT id FROM workspace_chats LIMIT 1"))
-            await conn.execute(text("SELECT id FROM workspace_chat_metadata LIMIT 1"))
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all, checkfirst=True)
             await conn.execute(text("ALTER TABLE citations ALTER COLUMN excerpt TYPE TEXT"))
             await conn.execute(text("ALTER TABLE messages ADD COLUMN IF NOT EXISTS web_sources JSONB"))
-            await conn.commit()
-    except Exception:
-        needs_reset = True
-            
-    # 2. Perform recreation using a fresh transaction block if needed
-    if needs_reset:
-        print("Database schema mismatch or missing columns detected. Recreating all tables...")
-        async with engine.begin() as conn:
-            try:
-                await conn.execute(text("DROP TABLE IF EXISTS alembic_version CASCADE"))
-            except Exception:
-                pass
-            await conn.run_sync(Base.metadata.drop_all)
-            await conn.run_sync(Base.metadata.create_all)
-        print("Database tables recreated successfully.")
+    except Exception as schema_err:
+        print(f"[STARTUP ERROR] Non-destructive schema alignment failed (run 'alembic upgrade head'): {schema_err}")
 
     # 3. Run onboarding migration for existing users
     try:

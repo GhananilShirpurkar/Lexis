@@ -16,8 +16,10 @@ from app.models.chat import Chat
 from app.models.document import Document
 from app.models.message import Message
 from app.models.citation import Citation
+from app.models.user import User
 from app.schemas.chat import ChatCreate, ChatUpdate, ChatResponse, ChatDetailResponse, MessageResponse, MessageSubmit
-from app.storage.r2_client import delete_file
+from app.storage.r2_client import delete_file, delete_prefix
+from app.rag.semantic_cache import semantic_cache
 from app.config import settings
 from app.cache import cache
 from app.documents.summarizer import generate_document_summary
@@ -171,9 +173,24 @@ async def get_chat(
     db: AsyncSession = Depends(get_db)
 ):
     user_id = request.state.user_id
+
+    # Always verify ownership BEFORE consulting shared Redis cache to prevent IDOR
+    owner_query = select(Chat.id).where(Chat.id == chat_id, Chat.user_id == user_id)
+    owner_result = await db.execute(owner_query)
+    if owner_result.scalar_one_or_none() is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "error": {
+                    "code": "CHAT_NOT_FOUND",
+                    "message": "The requested chat does not exist or does not belong to you."
+                }
+            }
+        )
+
     cache_key = f"chat:{chat_id}:meta"
     cached = await cache.get(cache_key)
-    if cached:
+    if cached and str(cached.get("user_id")) == str(user_id):
         return ChatDetailResponse(**cached)
 
     # Join or fetch messages eagerly if needed, standard query with ownership check
@@ -216,17 +233,11 @@ async def get_chat_messages(
     db: AsyncSession = Depends(get_db)
 ):
     user_id = request.state.user_id
-    cache_key = f"chat:{chat_id}:messages:{limit}:{offset}"
-    cached = await cache.get(cache_key)
-    if cached:
-        return [MessageResponse(**m) for m in cached]
 
-    # 1. Verify chat ownership first to prevent leaking message history of foreign chats
-    chat_query = select(Chat).where(Chat.id == chat_id, Chat.user_id == user_id)
+    # 1. Verify chat ownership BEFORE reading Redis cache to prevent cross-tenant leakage
+    chat_query = select(Chat.id).where(Chat.id == chat_id, Chat.user_id == user_id)
     chat_result = await db.execute(chat_query)
-    chat = chat_result.scalars().first()
-
-    if not chat:
+    if chat_result.scalar_one_or_none() is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={
@@ -236,6 +247,11 @@ async def get_chat_messages(
                 }
             }
         )
+
+    cache_key = f"chat:{chat_id}:messages:{limit}:{offset}"
+    cached = await cache.get(cache_key)
+    if cached is not None:
+        return [MessageResponse(**m) for m in cached]
 
     # 2. Fetch messages ordered by created_at ASC with citations
     from sqlalchemy import case
@@ -257,6 +273,56 @@ async def get_chat_messages(
     messages_dump = [MessageResponse.model_validate(m).model_dump(mode="json") for m in messages]
     await cache.set(cache_key, messages_dump, ttl=60)
     return messages
+
+
+async def _get_user_retrieval_config(user_id: uuid.UUID, db: AsyncSession) -> dict:
+    """Loads per-user hybrid retrieval preferences with server defaults."""
+    cache_key = f"user:{user_id}:settings"
+    user_settings = await cache.get(cache_key)
+    if user_settings is None:
+        res = await db.execute(select(User.settings).where(User.id == user_id))
+        raw = res.scalar_one_or_none()
+        user_settings = raw if isinstance(raw, dict) else {}
+
+    mode = user_settings.get("retrieval_mode", settings.RETRIEVAL_MODE)
+    if mode not in ("hybrid", "dense", "bm25"):
+        mode = settings.RETRIEVAL_MODE
+
+    try:
+        dense_w = max(0.0, min(1.0, float(user_settings.get("dense_weight", settings.DENSE_WEIGHT))))
+    except (TypeError, ValueError):
+        dense_w = settings.DENSE_WEIGHT
+
+    try:
+        bm25_w = max(0.0, min(1.0, float(user_settings.get("bm25_weight", settings.BM25_WEIGHT))))
+    except (TypeError, ValueError):
+        bm25_w = settings.BM25_WEIGHT
+
+    try:
+        candidate_k = max(5, min(50, int(user_settings.get("candidate_k", settings.RETRIEVAL_CANDIDATE_K))))
+    except (TypeError, ValueError):
+        candidate_k = settings.RETRIEVAL_CANDIDATE_K
+
+    try:
+        cache_threshold = max(
+            0.5,
+            min(1.0, float(user_settings.get("semantic_cache_threshold", settings.SEMANTIC_CACHE_THRESHOLD))),
+        )
+    except (TypeError, ValueError):
+        cache_threshold = settings.SEMANTIC_CACHE_THRESHOLD
+
+    return {
+        "retrieval_mode": mode,
+        "dense_weight": dense_w,
+        "bm25_weight": bm25_w,
+        "rerank_enabled": bool(user_settings.get("rerank_enabled", settings.RERANK_ENABLED)),
+        "candidate_k": candidate_k,
+        "rrf_k": settings.RRF_K,
+        "semantic_cache_enabled": bool(
+            user_settings.get("semantic_cache_enabled", settings.SEMANTIC_CACHE_ENABLED)
+        ),
+        "semantic_cache_threshold": cache_threshold,
+    }
 
 
 @router.post(
@@ -318,9 +384,16 @@ async def submit_message(
                     }
                 }
             )
+        retrieval_config = await _get_user_retrieval_config(user_id, db)
         from app.rag.pipeline import query_unified
         return StreamingResponse(
-            query_unified(project_id=chat.project_id, user_message=payload.content, provider=provider, db=db),
+            query_unified(
+                project_id=chat.project_id,
+                user_message=payload.content,
+                provider=provider,
+                db=db,
+                retrieval_config=retrieval_config,
+            ),
             media_type="text/event-stream"
         )
 
@@ -355,6 +428,7 @@ async def submit_message(
                     }
                 }
             )
+        retrieval_config = await _get_user_retrieval_config(user_id, db)
         from app.rag.pipeline import query_workspace
         return StreamingResponse(
             query_workspace(
@@ -362,7 +436,8 @@ async def submit_message(
                 workspace_chat_id=chat.id,
                 user_message=payload.content,
                 provider=provider,
-                db=db
+                db=db,
+                retrieval_config=retrieval_config,
             ),
             media_type="text/event-stream"
         )
@@ -429,7 +504,8 @@ async def submit_message(
             }
         )
 
-    # 5. Call query generator and stream (pass web_search flag)
+    # 5. Call query generator and stream (pass web_search flag & user retrieval preferences)
+    retrieval_config = await _get_user_retrieval_config(user_id, db)
     from app.rag.pipeline import query as rag_query
     return StreamingResponse(
         rag_query(
@@ -437,7 +513,8 @@ async def submit_message(
             user_message=payload.content,
             provider=provider,
             db=db,
-            web_search_enabled=payload.web_search
+            web_search_enabled=payload.web_search,
+            retrieval_config=retrieval_config,
         ),
         media_type="text/event-stream"
     )
@@ -605,9 +682,17 @@ async def delete_chat(
                 await db.delete(doc)
                 await db.commit()
 
-                # Clean up external storage
+                # Clean up external storage (original + vector index backup)
                 try:
                     delete_file(r2_key)
+                except Exception:
+                    pass
+                try:
+                    delete_prefix(f"indices/{user_id}/{doc_id_to_check}/")
+                except Exception:
+                    pass
+                try:
+                    await semantic_cache.invalidate_document(str(doc_id_to_check))
                 except Exception:
                     pass
 

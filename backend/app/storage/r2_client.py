@@ -159,6 +159,43 @@ def delete_file(r2_key: str) -> None:
     except Exception as e:
         storage_breaker._record_failure(e)
 
+
+def delete_prefix(prefix: str) -> int:
+    """
+    Deletes all objects under a given S3/Tigris key prefix (e.g., 'indices/{user_id}/{doc_id}/').
+    Returns the number of deleted objects.
+    """
+    client = get_r2_client()
+    if isinstance(client, MagicMock):
+        return 0
+
+    from app.core.circuit_breaker import storage_breaker, CircuitBreakerOpenException
+
+    deleted = 0
+    try:
+        import time
+        now = time.time()
+        if storage_breaker.state == "OPEN":
+            if now - storage_breaker.last_state_change > storage_breaker.recovery_timeout:
+                storage_breaker.state = "HALF-OPEN"
+                storage_breaker.last_state_change = now
+            else:
+                raise CircuitBreakerOpenException("tigris_storage", "Storage service temporarily unavailable.")
+
+        resp = client.list_objects_v2(Bucket=settings.S3_BUCKET_NAME, Prefix=prefix)
+        for obj in resp.get("Contents", []):
+            key = obj.get("Key")
+            if key:
+                client.delete_object(Bucket=settings.S3_BUCKET_NAME, Key=key)
+                deleted += 1
+        storage_breaker._record_success()
+    except CircuitBreakerOpenException as cbo:
+        logger.error(f"Tigris Storage Circuit Breaker OPEN during prefix delete: {cbo}")
+    except Exception as e:
+        storage_breaker._record_failure(e)
+        logger.error(f"Failed to delete prefix {prefix} from Tigris: {e}")
+    return deleted
+
 def get_file_content(r2_key: str) -> bytes | None:
     """
     Fetches raw bytes for a file stored in Tigris/S3.

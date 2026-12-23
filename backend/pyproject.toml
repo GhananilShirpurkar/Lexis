@@ -30,6 +30,8 @@ dependencies = [
     "llama-index-readers-file",
     "tavily-python>=0.7.26",
     "redis>=8.0.1",
+    "rank-bm25>=0.2.2",
+    "flashrank>=0.2.10",
 ]
 
 [tool.hatch.build.targets.wheel]

@@ -420,7 +420,10 @@ const Dashboard = () => {
 
   // Form states
   const [queryText, setQueryText] = useState('');
-  const [provider, setProvider] = useState('gemini');
+  const [provider, setProvider] = useState(() => {
+    const saved = localStorage.getItem('lexis_selected_model');
+    return saved === 'groq' ? 'groq' : 'gemini';
+  });
 
   // Upload state
   const [isUploading, setIsUploading] = useState(false);
@@ -439,6 +442,8 @@ const Dashboard = () => {
   const [webSearchEnabled, setWebSearchEnabled] = useState(false);
   const [webSourcesMap, setWebSourcesMap] = useState({});  // msgIndex -> web_sources[]
   const [webSearchCount, setWebSearchCount] = useState(0);
+  const [retrievalMetaMap, setRetrievalMetaMap] = useState({}); // msgId -> retrieval telemetry
+  const [cacheMetaMap, setCacheMetaMap] = useState({}); // msgId -> semantic cache telemetry
 
   // Sizing & density states
   const [fontSize, setFontSize] = useState('medium');
@@ -524,6 +529,7 @@ const Dashboard = () => {
     };
     handleResize(); // run initially
     window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
   }, []);
 
   // SSE Event Listener for Active Chat Summary & Status Updates
@@ -670,7 +676,7 @@ const Dashboard = () => {
   const fetchNotifications = async () => {
     try {
       const res = await apiClient.get('/notifications');
-      setNotifications(res.data.filter(n => !n.is_read));
+      setNotifications((res.data || []).filter(n => n.status !== 'read'));
     } catch (err) {
       console.error('Error fetching notifications:', err);
     }
@@ -718,12 +724,22 @@ const Dashboard = () => {
     if (!workspaceName.trim() || !showEditWorkspaceModal) return;
     setIsSubmittingWorkspace(true);
     const wsId = showEditWorkspaceModal.id;
+    const prevIds = new Set((showEditWorkspaceModal.member_chats || []).map(c => c.id));
+    const nextIds = new Set(selectedChatIds);
+    const toAdd = [...nextIds].filter(id => !prevIds.has(id));
+    const toRemove = [...prevIds].filter(id => !nextIds.has(id));
+
     try {
-      const res = await apiClient.put(`/workspaces/${wsId}`, {
-        name: workspaceName.trim(),
-        chat_ids: selectedChatIds
+      let latestRes = await apiClient.patch(`/workspaces/${wsId}`, {
+        name: workspaceName.trim()
       });
-      setWorkspaces(prev => prev.map(w => w.id === wsId ? res.data : w));
+      for (const chatId of toRemove) {
+        latestRes = await apiClient.delete(`/workspaces/${wsId}/chats/${chatId}`);
+      }
+      for (const chatId of toAdd) {
+        latestRes = await apiClient.post(`/workspaces/${wsId}/chats`, { chat_id: chatId });
+      }
+      setWorkspaces(prev => prev.map(w => w.id === wsId ? latestRes.data : w));
       setShowEditWorkspaceModal(null);
       setWorkspaceName('');
       setSelectedChatIds([]);
@@ -903,7 +919,7 @@ const Dashboard = () => {
         setNotifications(notifications.filter(n => n.id !== notifId));
       },
       apiCall: async () => {
-        await apiClient.patch(`/notifications/${notifId}`, { is_read: true });
+        await apiClient.patch(`/notifications/${notifId}`, { status: 'read' });
       },
       rollbackFn: () => {
         setNotifications(previousNotifications);
@@ -1190,6 +1206,7 @@ const Dashboard = () => {
       const reader = response.body.getReader();
       const decoder = new TextDecoder('utf-8');
       let done = false;
+      let buffer = '';
       let tempAnswer = '';
       let pendingWebSources = [];
       let systemWarningText = null;
@@ -1197,41 +1214,61 @@ const Dashboard = () => {
       while (!done) {
         const { value, done: readerDone } = await reader.read();
         done = readerDone;
-        const chunk = decoder.decode(value, { stream: !done });
-        
-        // SSE formatting parser: data: {...}\n\n
-        const lines = chunk.split('\n');
-        for (const line of lines) {
+        buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+
+        // SSE framing parser with cross-chunk line buffering
+        const lines = buffer.split('\n');
+        buffer = done ? '' : (lines.pop() || '');
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
           if (line.startsWith('data: ')) {
             try {
               const data = JSON.parse(line.substring(6));
               if (data.type === 'token') {
                 tempAnswer += data.content;
                 setStreamedResponse(tempAnswer);
+              } else if (data.type === 'web_search_status') {
+                setWebSearchCount(data.count || 0);
+                if (data.warning) systemWarningText = data.warning;
               } else if (data.type === 'sources') {
                 pendingWebSources = data.sources || [];
               } else if (data.type === 'warning') {
                 systemWarningText = data.message;
               } else if (data.type === 'done') {
+                const finalWebSources = (data.web_sources && data.web_sources.length > 0)
+                  ? data.web_sources
+                  : pendingWebSources;
+                const finalWarning = data.system_warning || systemWarningText;
+
                 // Final answer arrived
                 const finalAssistantMessage = {
+                  id: data.message_id,
                   role: 'assistant',
                   content: data.full_response || tempAnswer,
                   citations: data.citations || [],
                   created_at: new Date(),
-                  web_sources: pendingWebSources,
-                  system_warning: systemWarningText
+                  web_sources: finalWebSources,
+                  system_warning: finalWarning,
+                  retrieval: data.retrieval || null,
+                  cache: data.cache || null
                 };
 
                 setMessages(prev => [...prev, finalAssistantMessage]);
 
-                if (pendingWebSources && pendingWebSources.length > 0) {
+                if (data.retrieval && data.message_id) {
+                  setRetrievalMetaMap(prev => ({ ...prev, [data.message_id]: data.retrieval }));
+                }
+                if (data.cache?.hit && data.message_id) {
+                  setCacheMetaMap(prev => ({ ...prev, [data.message_id]: data.cache }));
+                }
+
+                if (finalWebSources && finalWebSources.length > 0) {
                   setWebSourcesMap(prev => {
                     const newMap = { ...prev };
                     const msgId = data.message_id || `msg_${Date.now()}`;
-                    newMap[msgId] = pendingWebSources;
+                    newMap[msgId] = finalWebSources;
                     if (data.full_response) {
-                      newMap[data.full_response.slice(0, 40)] = pendingWebSources;
+                      newMap[data.full_response.slice(0, 40)] = finalWebSources;
                     }
                     return newMap;
                   });
@@ -1664,7 +1701,7 @@ const Dashboard = () => {
             ref={fileInputRef} 
             style={{ display: 'none' }} 
             onChange={handleFileUpload}
-            accept=".pdf,.docx,.txt"
+            accept=".pdf,.docx,.doc,.xlsx,.xls,.pptx,.ppt,.md,.html,.htm,.txt"
           />
 
           {isUploading && (
@@ -1871,6 +1908,73 @@ const Dashboard = () => {
                       />
                     )}
 
+                    {/* Retrieval & semantic cache badges (v1.2 + v1.3 telemetry) */}
+                    {(() => {
+                      const rMeta = m.role === 'assistant' && !m.is_error
+                        ? (m.retrieval || (m.id && retrievalMetaMap[m.id]))
+                        : null;
+                      const cMeta = m.role === 'assistant' && !m.is_error
+                        ? (m.cache?.hit ? m.cache : (m.id && cacheMetaMap[m.id]))
+                        : null;
+                      if (!rMeta && !cMeta) return null;
+                      const modeLabel = rMeta
+                        ? (rMeta.mode === 'hybrid'
+                            ? 'Hybrid'
+                            : rMeta.mode === 'bm25'
+                              ? 'BM25'
+                              : 'Dense')
+                        : null;
+                      return (
+                        <div style={{ marginTop: '10px', display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                          {rMeta && (
+                            <div
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '6px',
+                                padding: '2px 8px',
+                                borderRadius: '9999px',
+                                border: '1px solid var(--color-hairline)',
+                                backgroundColor: 'var(--color-canvas-soft)',
+                                color: 'var(--color-body-mid)',
+                                fontSize: '10px',
+                                fontFamily: 'var(--font-mono)',
+                                letterSpacing: '0.2px',
+                              }}
+                              title={`Dense: ${rMeta.dense_count ?? 0} · BM25: ${rMeta.bm25_count ?? 0}${rMeta.reranked ? ' · Cross-Encoder Reranked' : ''}${rMeta.dense_skipped_reason ? ` · Fallback (${rMeta.dense_skipped_reason})` : ''}`}
+                            >
+                              <span>{modeLabel}</span>
+                              {rMeta.reranked && <span>· Reranked</span>}
+                            </div>
+                          )}
+                          {cMeta?.hit && (
+                            <div
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '5px',
+                                padding: '2px 8px',
+                                borderRadius: '9999px',
+                                border: '1px solid rgba(16, 185, 129, 0.35)',
+                                backgroundColor: 'rgba(16, 185, 129, 0.08)',
+                                color: 'var(--color-accent-green)',
+                                fontSize: '10px',
+                                fontFamily: 'var(--font-mono)',
+                                letterSpacing: '0.2px',
+                              }}
+                              title={`Semantic cache ${cMeta.match_type} hit · Similarity: ${Math.round((cMeta.similarity ?? 1) * 100)}% · Lookup: ${cMeta.latency_ms ?? 0}ms`}
+                            >
+                              <span>
+                                Cached · {cMeta.match_type === 'exact'
+                                  ? 'Exact'
+                                  : `${Math.round((cMeta.similarity ?? 0) * 100)}%`}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+
                     {/* Web Sources Grid Display */}
                     {(() => {
                       const sources = m.web_sources || (m.message_id && webSourcesMap[m.message_id]) || webSourcesMap[idx];
@@ -1896,7 +2000,13 @@ const Dashboard = () => {
                                   <ExternalLink className="icon-tiny" />
                                 </div>
                                 <div className="ws-card-snippet">{ws.snippet}</div>
-                                <div className="ws-card-url">{new URL(ws.url).hostname}</div>
+                                <div className="ws-card-url">{(() => {
+                                  try {
+                                    return new URL(ws.url).hostname;
+                                  } catch {
+                                    return ws.url || 'web';
+                                  }
+                                })()}</div>
                               </a>
                             ))}
                           </div>
@@ -2202,7 +2312,7 @@ const Dashboard = () => {
         ref={newSessionFileInputRef}
         style={{ display: 'none' }}
         onChange={e => { const f = e.target.files?.[0]; if (f) handleNewSessionUpload(f); }}
-        accept=".pdf,.docx,.txt"
+        accept=".pdf,.docx,.doc,.xlsx,.xls,.pptx,.ppt,.md,.html,.htm,.txt"
       />
 
       {/* ── Workspace Modal ──────────────────────────────────────────────── */}

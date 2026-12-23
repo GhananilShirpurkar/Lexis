@@ -1,0 +1,588 @@
+"""
+Hybrid Retrieval Engine (v1.2):
+- Dense vector retrieval (Gemini embeddings via google-genai, MockEmbedding fallback)
+- Sparse keyword retrieval (BM25Okapi over LlamaIndex docstore nodes)
+- Weighted Reciprocal Rank Fusion (RRF)
+- Cross-encoder re-ranking (FlashRank ONNX, with graceful RRF fallback)
+"""
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import re
+import threading
+from typing import Any
+
+from app.config import settings
+from google import genai
+from google.genai import types
+from llama_index.core.embeddings import BaseEmbedding, MockEmbedding
+from llama_index.core.schema import BaseNode, NodeWithScore
+from pydantic import Field
+from rank_bm25 import BM25Okapi
+
+logger = logging.getLogger(__name__)
+
+RETRIEVAL_META_FILENAME = "retrieval_meta.json"
+TOKEN_PATTERN = re.compile(r"[a-z0-9]+")
+STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "from",
+    "has", "have", "in", "is", "it", "of", "on", "or", "that", "the", "this",
+    "to", "was", "were", "will", "with",
+})
+
+VALID_RETRIEVAL_MODES = ("hybrid", "dense", "bm25")
+
+
+# ─── Dense Embedding Backend ─────────────────────────────────────────────────
+
+
+class GeminiEmbeddingModel(BaseEmbedding):
+    """LlamaIndex embedding adapter backed by the modern google-genai SDK."""
+
+    api_key: str = Field(description="Google Gemini API key")
+    model_name: str = Field(default="gemini-embedding-001", description="Primary embedding model")
+    output_dimensionality: int = Field(default=768, description="Target embedding vector dimension")
+    fallback_models: list[str] = Field(
+        default_factory=lambda: ["text-embedding-004"],
+        description="Fallback embedding models tried in order on non-auth errors",
+    )
+
+    def _embed(self, contents: list[str], task_type: str) -> list[list[float]]:
+        client = genai.Client(api_key=self.api_key, http_options={"timeout": 30000})
+        models_to_try = [self.model_name] + [
+            m for m in self.fallback_models if m != self.model_name
+        ]
+        config = types.EmbedContentConfig(
+            task_type=task_type,
+            output_dimensionality=self.output_dimensionality,
+        )
+
+        last_err: Exception | None = None
+        for model in models_to_try:
+            try:
+                response = client.models.embed_content(
+                    model=model,
+                    contents=contents,
+                    config=config,
+                )
+                embeddings = getattr(response, "embeddings", None) or []
+                if not embeddings:
+                    raise ValueError(f"Empty embedding response from model {model}")
+                return [list(emb.values) for emb in embeddings]
+            except Exception as err:
+                last_err = err
+                err_str = str(err).lower()
+                logger.warning(
+                    f"Gemini embedding model '{model}' failed: {type(err).__name__}: {err}"
+                )
+                if any(t in err_str for t in ("401", "403", "invalid_api_key", "unauthorized")):
+                    break
+
+        raise RuntimeError(f"All Gemini embedding models failed: {last_err}")
+
+    def _get_query_embedding(self, query: str) -> list[float]:
+        return self._embed([query], task_type="RETRIEVAL_QUERY")[0]
+
+    async def _aget_query_embedding(self, query: str) -> list[float]:
+        return await asyncio.to_thread(self._get_query_embedding, query)
+
+    def _get_text_embedding(self, text: str) -> list[float]:
+        return self._embed([text], task_type="RETRIEVAL_DOCUMENT")[0]
+
+    def _get_text_embeddings(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        all_vectors: list[list[float]] = []
+        batch_size = 100
+        for i in range(0, len(texts), batch_size):
+            batch = texts[i : i + batch_size]
+            all_vectors.extend(self._embed(batch, task_type="RETRIEVAL_DOCUMENT"))
+        return all_vectors
+
+
+def get_embed_metadata() -> dict[str, Any]:
+    """Describes the currently active embedding model for index compatibility checks."""
+    if settings.FORCE_MOCK_LLM or not settings.GEMINI_API_KEY:
+        return {
+            "embed_provider": "mock",
+            "embed_model": "mock-embedding",
+            "embed_dim": 1536,
+        }
+    return {
+        "embed_provider": "gemini",
+        "embed_model": settings.GEMINI_EMBEDDING_MODEL,
+        "embed_dim": settings.GEMINI_EMBEDDING_DIM,
+    }
+
+
+def get_embed_model() -> BaseEmbedding:
+    """Returns GeminiEmbeddingModel when configured, else MockEmbedding."""
+    if settings.FORCE_MOCK_LLM or not settings.GEMINI_API_KEY:
+        return MockEmbedding(embed_dim=1536)
+    return GeminiEmbeddingModel(
+        api_key=settings.GEMINI_API_KEY,
+        model_name=settings.GEMINI_EMBEDDING_MODEL,
+        output_dimensionality=settings.GEMINI_EMBEDDING_DIM,
+    )
+
+
+def write_retrieval_meta(persist_dir: str, meta: dict[str, Any] | None = None) -> None:
+    """Persists embedding metadata alongside a LlamaIndex vector store."""
+    payload = meta or get_embed_metadata()
+    path = os.path.join(persist_dir, RETRIEVAL_META_FILENAME)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+
+
+def read_retrieval_meta(persist_dir: str) -> dict[str, Any] | None:
+    """Reads embedding metadata for a persisted index if present."""
+    path = os.path.join(persist_dir, RETRIEVAL_META_FILENAME)
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception as err:
+        logger.warning(f"Failed to read {path}: {err}")
+        return None
+
+
+def _inspect_stored_embed_dim(persist_dir: str) -> int | None:
+    """Best-effort detection of vector dimension from legacy default__vector_store.json."""
+    vs_path = os.path.join(persist_dir, "default__vector_store.json")
+    if not os.path.exists(vs_path):
+        return None
+    try:
+        with open(vs_path, encoding="utf-8") as f:
+            data = json.load(f)
+        embedding_dict = data.get("embedding_dict") or {}
+        for vec in embedding_dict.values():
+            if isinstance(vec, list) and vec:
+                return len(vec)
+    except Exception as err:
+        logger.warning(f"Could not inspect vector dim in {vs_path}: {err}")
+    return None
+
+
+def _check_dense_compatibility(persist_dir: str | None) -> tuple[bool, str | None]:
+    """
+    Verifies that the active embed_model matches the persisted index vectors.
+    Prevents numpy shape mismatches or mixing mock vectors with real Gemini vectors.
+    """
+    if not persist_dir or not os.path.exists(persist_dir):
+        return True, None
+
+    active = get_embed_metadata()
+    stored = read_retrieval_meta(persist_dir)
+
+    if stored is not None:
+        if stored.get("embed_provider") != active["embed_provider"]:
+            return (
+                False,
+                f"embed_provider_mismatch:{stored.get('embed_provider')}!={active['embed_provider']}",
+            )
+        if stored.get("embed_dim") != active["embed_dim"]:
+            return (
+                False,
+                f"embed_dim_mismatch:{stored.get('embed_dim')}!={active['embed_dim']}",
+            )
+        return True, None
+
+    # Legacy index without retrieval_meta.json — inspect stored vector dim
+    stored_dim = _inspect_stored_embed_dim(persist_dir)
+    if stored_dim is not None and stored_dim != active["embed_dim"]:
+        return False, f"legacy_embed_dim_mismatch:{stored_dim}!={active['embed_dim']}"
+
+    return True, None
+
+
+# ─── Sparse BM25 Retrieval ───────────────────────────────────────────────────
+
+
+def tokenize(text: str) -> list[str]:
+    """Lowercase alphanumeric tokenizer with light stopword filtering."""
+    if not text:
+        return []
+    tokens = TOKEN_PATTERN.findall(text.lower())
+    filtered = [t for t in tokens if t not in STOPWORDS]
+    return filtered if filtered else tokens
+
+
+def _clone_node_with_metadata(node: BaseNode, extra_meta: dict[str, Any]) -> BaseNode:
+    """Returns a shallow copy of a node with merged metadata to avoid mutating docstore."""
+    copied = node.model_copy(deep=False)
+    merged_meta = dict(node.metadata or {})
+    merged_meta.update(extra_meta)
+    copied.metadata = merged_meta
+    return copied
+
+
+def bm25_retrieve(nodes: list[BaseNode], query: str, top_k: int = 15) -> list[NodeWithScore]:
+    """
+    Scores docstore nodes against query using BM25Okapi.
+    Handles empty corpora and single-node corpora (where Okapi IDF collapses to 0).
+    """
+    if not nodes or not query or top_k <= 0:
+        return []
+
+    query_tokens = tokenize(query)
+    if not query_tokens:
+        return []
+
+    tokenized_corpus = [tokenize(n.get_content() if hasattr(n, "get_content") else (n.text or "")) for n in nodes]
+    non_empty_indices = [i for i, toks in enumerate(tokenized_corpus) if toks]
+    if not non_empty_indices:
+        return []
+
+    filtered_nodes = [nodes[i] for i in non_empty_indices]
+    filtered_corpus = [tokenized_corpus[i] for i in non_empty_indices]
+
+    if len(filtered_nodes) == 1:
+        # Single-chunk doc: BM25Okapi IDF is 0 for terms present in the only doc,
+        # so compute exact unique query-term coverage ratio instead.
+        doc_token_set = set(filtered_corpus[0])
+        hits = sum(1 for qt in set(query_tokens) if qt in doc_token_set)
+        if hits == 0:
+            return []
+        overlap_score = hits / len(set(query_tokens))
+        return [NodeWithScore(node=_clone_node_with_metadata(filtered_nodes[0], {}), score=float(overlap_score))]
+
+    bm25 = BM25Okapi(filtered_corpus)
+    scores = bm25.get_scores(query_tokens)
+
+    scored = [
+        (idx, float(score))
+        for idx, score in enumerate(scores)
+        if score > 0.0
+    ]
+    if not scored:
+        return []
+
+    scored.sort(key=lambda pair: pair[1], reverse=True)
+    return [
+        NodeWithScore(node=_clone_node_with_metadata(filtered_nodes[idx], {}), score=score)
+        for idx, score in scored[:top_k]
+    ]
+
+
+# ─── Reciprocal Rank Fusion (RRF) ────────────────────────────────────────────
+
+
+def _node_key(nws: NodeWithScore) -> str:
+    node = nws.node
+    node_id = getattr(node, "node_id", None) or getattr(node, "id_", None)
+    if node_id:
+        return str(node_id)
+    text = (node.get_content() if hasattr(node, "get_content") else (node.text or "")).strip()
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()
+
+
+def reciprocal_rank_fusion(
+    dense_nodes: list[NodeWithScore],
+    sparse_nodes: list[NodeWithScore],
+    k: int = 60,
+    dense_weight: float = 0.5,
+    sparse_weight: float = 0.5,
+) -> list[NodeWithScore]:
+    """
+    Combines dense and sparse ranked lists via weighted Reciprocal Rank Fusion:
+      RRF(d) = w_dense / (k + rank_dense(d)) + w_sparse / (k + rank_sparse(d))
+    """
+    k = max(1, int(k))
+    fused: dict[str, dict[str, Any]] = {}
+
+    for rank, nws in enumerate(dense_nodes, start=1):
+        key = _node_key(nws)
+        entry = fused.setdefault(
+            key,
+            {
+                "node": nws.node,
+                "rrf_score": 0.0,
+                "dense_rank": None,
+                "bm25_rank": None,
+                "dense_score": None,
+                "bm25_score": None,
+                "sources": [],
+            },
+        )
+        entry["rrf_score"] += dense_weight / (k + rank)
+        entry["dense_rank"] = rank
+        entry["dense_score"] = float(nws.score) if nws.score is not None else None
+        if "dense" not in entry["sources"]:
+            entry["sources"].append("dense")
+
+    for rank, nws in enumerate(sparse_nodes, start=1):
+        key = _node_key(nws)
+        entry = fused.setdefault(
+            key,
+            {
+                "node": nws.node,
+                "rrf_score": 0.0,
+                "dense_rank": None,
+                "bm25_rank": None,
+                "dense_score": None,
+                "bm25_score": None,
+                "sources": [],
+            },
+        )
+        entry["rrf_score"] += sparse_weight / (k + rank)
+        entry["bm25_rank"] = rank
+        entry["bm25_score"] = float(nws.score) if nws.score is not None else None
+        if "bm25" not in entry["sources"]:
+            entry["sources"].append("bm25")
+
+    ranked = sorted(fused.values(), key=lambda e: e["rrf_score"], reverse=True)
+    result: list[NodeWithScore] = []
+    for entry in ranked:
+        retrieval_info = {
+            "sources": entry["sources"],
+            "dense_rank": entry["dense_rank"],
+            "bm25_rank": entry["bm25_rank"],
+            "dense_score": entry["dense_score"],
+            "bm25_score": entry["bm25_score"],
+            "rrf_score": round(entry["rrf_score"], 6),
+        }
+        copied_node = _clone_node_with_metadata(entry["node"], {"retrieval": retrieval_info})
+        result.append(NodeWithScore(node=copied_node, score=float(entry["rrf_score"])))
+    return result
+
+
+# ─── Cross-Encoder Re-Ranking (FlashRank ONNX) ───────────────────────────────
+
+
+class CrossEncoderReranker:
+    """Lazy-loaded FlashRank ONNX cross-encoder with thread-safe initialization."""
+
+    def __init__(self, model_name: str, cache_dir: str):
+        self.model_name = model_name
+        self.cache_dir = cache_dir
+        self._ranker: Any = None
+        self._failed: bool = False
+        self._lock = threading.Lock()
+
+    def _get_ranker(self) -> Any:
+        if self._ranker is not None:
+            return self._ranker
+        if self._failed:
+            return None
+        with self._lock:
+            if self._ranker is not None:
+                return self._ranker
+            if self._failed:
+                return None
+            try:
+                from flashrank import Ranker
+
+                os.makedirs(self.cache_dir, exist_ok=True)
+                self._ranker = Ranker(model_name=self.model_name, cache_dir=self.cache_dir)
+                logger.info(f"FlashRank cross-encoder loaded: {self.model_name}")
+            except Exception as err:
+                self._failed = True
+                logger.warning(
+                    f"FlashRank initialization failed ({self.model_name}); falling back to RRF ordering: {err}"
+                )
+                return None
+        return self._ranker
+
+    def rerank(
+        self,
+        query: str,
+        nodes: list[NodeWithScore],
+        top_k: int,
+        enabled: bool = True,
+    ) -> tuple[list[NodeWithScore], bool]:
+        """
+        Re-ranks candidate nodes against query using FlashRank.
+        Returns (top_k_nodes, was_reranked). Falls back to input order on any error.
+        """
+        if not nodes:
+            return [], False
+        if not enabled or settings.FORCE_MOCK_LLM or len(nodes) <= 1:
+            return nodes[:top_k], False
+
+        ranker = self._get_ranker()
+        if ranker is None:
+            return nodes[:top_k], False
+
+        try:
+            from flashrank import RerankRequest
+
+            passages = [
+                {
+                    "id": idx,
+                    "text": (
+                        nws.node.get_content()
+                        if hasattr(nws.node, "get_content")
+                        else (nws.node.text or "")
+                    )[:2000],
+                }
+                for idx, nws in enumerate(nodes)
+            ]
+            request = RerankRequest(query=query, passages=passages)
+            ranked = ranker.rerank(request)
+
+            reranked_nodes: list[NodeWithScore] = []
+            for item in ranked[:top_k]:
+                idx = item["id"]
+                ce_score = float(item.get("score", 0.0))
+                orig = nodes[idx]
+                prev_retrieval = dict((orig.node.metadata or {}).get("retrieval") or {})
+                prev_retrieval["rerank_score"] = round(ce_score, 6)
+                copied_node = _clone_node_with_metadata(
+                    orig.node,
+                    {"retrieval": prev_retrieval},
+                )
+                reranked_nodes.append(NodeWithScore(node=copied_node, score=ce_score))
+
+            return reranked_nodes, True
+        except Exception as err:
+            logger.warning(f"FlashRank rerank failed; falling back to RRF order: {err}")
+            return nodes[:top_k], False
+
+
+_reranker_instance: CrossEncoderReranker | None = None
+_reranker_lock = threading.Lock()
+
+
+def get_reranker() -> CrossEncoderReranker:
+    """Returns process-wide singleton CrossEncoderReranker configured from settings."""
+    global _reranker_instance
+    if (
+        _reranker_instance is None
+        or _reranker_instance.model_name != settings.RERANK_MODEL
+        or _reranker_instance.cache_dir != settings.RERANK_CACHE_DIR
+    ):
+        with _reranker_lock:
+            if (
+                _reranker_instance is None
+                or _reranker_instance.model_name != settings.RERANK_MODEL
+                or _reranker_instance.cache_dir != settings.RERANK_CACHE_DIR
+            ):
+                _reranker_instance = CrossEncoderReranker(
+                    model_name=settings.RERANK_MODEL,
+                    cache_dir=settings.RERANK_CACHE_DIR,
+                )
+    return _reranker_instance
+
+
+def rerank_nodes(
+    query: str,
+    nodes: list[NodeWithScore],
+    top_k: int = 5,
+    enabled: bool | None = None,
+) -> tuple[list[NodeWithScore], bool]:
+    """Convenience helper for single- or cross-document cross-encoder re-ranking."""
+    use_rerank = settings.RERANK_ENABLED if enabled is None else enabled
+    return get_reranker().rerank(query=query, nodes=nodes, top_k=top_k, enabled=use_rerank)
+
+
+# ─── Orchestrator ────────────────────────────────────────────────────────────
+
+
+def hybrid_retrieve(
+    index: Any,
+    query: str,
+    top_k: int = 5,
+    persist_dir: str | None = None,
+    mode: str | None = None,
+    dense_weight: float | None = None,
+    sparse_weight: float | None = None,
+    rrf_k: int | None = None,
+    candidate_k: int | None = None,
+    rerank_enabled: bool | None = None,
+) -> tuple[list[NodeWithScore], dict[str, Any]]:
+    """
+    Runs hybrid retrieval (dense + BM25 -> RRF -> FlashRank cross-encoder re-ranking)
+    against a loaded LlamaIndex VectorStoreIndex.
+    """
+    requested_mode = (mode or settings.RETRIEVAL_MODE or "hybrid").lower()
+    if requested_mode not in VALID_RETRIEVAL_MODES:
+        requested_mode = "hybrid"
+    if not settings.HYBRID_SEARCH_ENABLED and mode is None:
+        requested_mode = "dense"
+
+    w_dense = settings.DENSE_WEIGHT if dense_weight is None else max(0.0, float(dense_weight))
+    w_sparse = settings.BM25_WEIGHT if sparse_weight is None else max(0.0, float(sparse_weight))
+    if w_dense == 0.0 and w_sparse == 0.0:
+        w_dense, w_sparse = 0.5, 0.5
+
+    k_rrf = settings.RRF_K if rrf_k is None else int(rrf_k)
+    cand_k = max(top_k, settings.RETRIEVAL_CANDIDATE_K if candidate_k is None else int(candidate_k))
+    use_rerank = settings.RERANK_ENABLED if rerank_enabled is None else bool(rerank_enabled)
+
+    embed_model = get_embed_model()
+    dense_nodes: list[NodeWithScore] = []
+    sparse_nodes: list[NodeWithScore] = []
+    dense_skipped_reason: str | None = None
+
+    # 1. Dense vector retrieval
+    if requested_mode in ("hybrid", "dense"):
+        compatible, mismatch_reason = _check_dense_compatibility(persist_dir)
+        if compatible:
+            try:
+                retriever = index.as_retriever(
+                    similarity_top_k=cand_k,
+                    embed_model=embed_model,
+                )
+                dense_nodes = list(retriever.retrieve(query) or [])
+            except Exception as err:
+                dense_skipped_reason = f"dense_error:{type(err).__name__}"
+                logger.warning(f"Dense retrieval failed ({err}); continuing with BM25 if enabled.")
+        else:
+            dense_skipped_reason = mismatch_reason
+            logger.warning(
+                f"Skipping dense retrieval for {persist_dir} ({mismatch_reason}); using BM25 fallback."
+            )
+
+    # 2. Sparse BM25 retrieval (also acts as automatic fallback when dense fails/mismatches)
+    if requested_mode in ("hybrid", "bm25") or (requested_mode == "dense" and dense_skipped_reason):
+        docstore_nodes = list(index.docstore.docs.values()) if getattr(index, "docstore", None) else []
+        sparse_nodes = bm25_retrieve(docstore_nodes, query, top_k=cand_k)
+
+    # 3. Fuse candidates via Reciprocal Rank Fusion
+    if requested_mode == "dense" and dense_nodes:
+        fused_nodes = reciprocal_rank_fusion(
+            dense_nodes, [], k=k_rrf, dense_weight=1.0, sparse_weight=0.0
+        )
+        effective_mode = "dense"
+    elif requested_mode == "bm25" or (not dense_nodes and sparse_nodes):
+        fused_nodes = reciprocal_rank_fusion(
+            [], sparse_nodes, k=k_rrf, dense_weight=0.0, sparse_weight=1.0
+        )
+        effective_mode = "bm25"
+    else:
+        fused_nodes = reciprocal_rank_fusion(
+            dense_nodes,
+            sparse_nodes,
+            k=k_rrf,
+            dense_weight=w_dense,
+            sparse_weight=w_sparse,
+        )
+        effective_mode = "hybrid"
+
+    if not fused_nodes:
+        raise ValueError("NO_CONTENT_RETRIEVED")
+
+    # 4. Cross-encoder re-ranking down to top_k
+    rerank_pool = fused_nodes[:cand_k]
+    final_nodes, was_reranked = rerank_nodes(
+        query=query,
+        nodes=rerank_pool,
+        top_k=top_k,
+        enabled=use_rerank,
+    )
+
+    meta = {
+        "requested_mode": requested_mode,
+        "mode": effective_mode,
+        "dense_count": len(dense_nodes),
+        "bm25_count": len(sparse_nodes),
+        "fused_count": len(fused_nodes),
+        "reranked": was_reranked,
+        "rerank_model": settings.RERANK_MODEL if was_reranked else None,
+        "dense_skipped_reason": dense_skipped_reason,
+    }
+    return final_nodes, meta

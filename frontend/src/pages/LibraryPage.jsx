@@ -185,16 +185,32 @@ const LibraryPage = () => {
     return Object.entries(groups).filter(([_, items]) => items.length > 0);
   }, [filteredDocuments]);
 
-  // Download Handler
-  const handleDownload = (doc, e) => {
+  // Authenticated Download Handler
+  const handleDownload = async (doc, e) => {
     if (e) e.stopPropagation();
-    const downloadUrl = `/api/documents/${doc.id}/download`;
-    const link = document.createElement('a');
-    link.href = downloadUrl;
-    link.setAttribute('download', doc.filename);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    try {
+      const res = await apiClient.get(`/documents/${doc.id}/download`, {
+        responseType: 'blob'
+      });
+      const blobUrl = window.URL.createObjectURL(new Blob([res.data]));
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.setAttribute('download', doc.filename || 'document');
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.URL.revokeObjectURL(blobUrl);
+    } catch (err) {
+      console.error('Failed to download document:', err);
+      toast?.error?.(`Couldn't download "${doc.filename}".`);
+    }
+  };
+
+  const getStatusLabel = (status) => {
+    if (status === 'expired') return 'Expired';
+    if (status === 'pending') return 'Pending';
+    if (status === 'failed') return 'Failed';
+    return 'Ready';
   };
 
   // Open Rename Modal
@@ -510,7 +526,7 @@ const LibraryPage = () => {
                         <div className="doc-card-footer">
                           <span className={`doc-status-pill status-${doc.status || 'completed'}`}>
                             <Check className="icon-xs" />
-                            <span>Ready</span>
+                            <span>{getStatusLabel(doc.status)}</span>
                           </span>
 
                           <button
@@ -552,7 +568,7 @@ const LibraryPage = () => {
 
                         <div className="doc-list-col status-col">
                           <span className={`doc-status-pill status-${doc.status || 'completed'}`}>
-                            Ready
+                            {getStatusLabel(doc.status)}
                           </span>
                         </div>
 

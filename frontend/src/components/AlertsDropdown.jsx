@@ -1,6 +1,18 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Bell, CheckCircle, AlertTriangle, AlertCircle, Info, X } from './icons';
 
+const formatAlertTime = (dateStr) => {
+  if (!dateStr) return 'JUST NOW';
+  const diffMs = Date.now() - new Date(dateStr).getTime();
+  if (Number.isNaN(diffMs) || diffMs < 60000) return 'JUST NOW';
+  const mins = Math.floor(diffMs / 60000);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  const days = Math.floor(hrs / 24);
+  return `${days}d ago`;
+};
+
 const AlertsDropdown = ({ notifications = [], onDismiss }) => {
   const [open, setOpen] = useState(false);
   const dropdownRef = useRef(null);
@@ -60,8 +72,9 @@ const AlertsDropdown = ({ notifications = [], onDismiss }) => {
                       {type === 'info' && <Info className="icon" />}
                     </div>
                     <div className="alert-content">
+                      {n.title && <span className="alert-title" style={{ fontWeight: 600, fontSize: '12px', display: 'block' }}>{n.title}</span>}
                       <span className="alert-message">{n.message}</span>
-                      <span className="alert-time">{n.timeAgo || 'JUST NOW'}</span>
+                      <span className="alert-time">{n.timeAgo || formatAlertTime(n.created_at)}</span>
                     </div>
                     <button 
                       className="alert-dismiss"

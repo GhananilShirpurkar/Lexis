@@ -1,5 +1,6 @@
 import uuid
 import os
+import re
 import shutil
 from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException, status, Request, UploadFile, File, Form, Response, BackgroundTasks
@@ -10,16 +11,24 @@ from app.db.session import get_db
 from app.models.document import Document
 from app.models.chat import Chat
 from app.documents.validation import validate_file, validate_file_size, calculate_expiry
-from app.storage.r2_client import upload_file, delete_file, get_file_content
+from app.storage.r2_client import upload_file, delete_file, delete_prefix, get_file_content
 from app.rag.pipeline import index_document
 from app.schemas.document import DocumentResponse, DocumentUpdate
 from app.config import settings
 from app.core.caching import invalidate_public_library
 from app.documents.summarizer import generate_document_summary
+from app.rag.semantic_cache import semantic_cache
 from app.cache import cache
 
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
+
+
+def _sanitize_filename(raw_name: str | None) -> str:
+    """Strips directory components, control chars, quotes, and CRLF from filenames."""
+    base = os.path.basename((raw_name or "document").replace("\\", "/"))
+    cleaned = re.sub(r'[\x00-\x1f\x7f"<>|:*?]', "_", base).strip()
+    return cleaned[:255] if cleaned and cleaned not in (".", "..") else "document"
 
 @router.post(
     "/upload",
@@ -72,8 +81,9 @@ async def upload_document(
                 }
             )
 
-    # 3. Validate file format and size
-    validate_file(file.filename, file.content_type)
+    # 3. Sanitize filename and validate file format and size
+    safe_filename = _sanitize_filename(file.filename)
+    validate_file(safe_filename, file.content_type)
     
     # Check headers for content-length if present, then actual size
     content_length = request.headers.get("content-length")
@@ -94,7 +104,7 @@ async def upload_document(
     r2_key = upload_file(
         user_id=user_id,
         doc_id=doc_id,
-        filename=file.filename,
+        filename=safe_filename,
         data=file_bytes,
         content_type=file.content_type
     )
@@ -103,7 +113,7 @@ async def upload_document(
     try:
         pipeline_result = index_document(
             file_bytes=file_bytes,
-            filename=file.filename,
+            filename=safe_filename,
             user_id=user_id,
             doc_id=doc_id
         )
@@ -128,7 +138,7 @@ async def upload_document(
         db_document = Document(
             id=doc_id,
             user_id=user_id,
-            filename=file.filename,
+            filename=safe_filename,
             r2_key=r2_key,
             status="completed",
             summary=pipeline_result["summary"],
@@ -144,7 +154,7 @@ async def upload_document(
             
             # Initial name fallback is filename
             if chat.title == "New Chat":
-                derived_title = file.filename
+                derived_title = safe_filename
                 if len(derived_title) > 60:
                     derived_title = derived_title[:60]
                 chat.title = derived_title
@@ -157,7 +167,7 @@ async def upload_document(
                 generate_document_summary,
                 chat.id,
                 doc_id,
-                file.filename,
+                safe_filename,
                 pipeline_result["text"]
             )
     except Exception as db_exc:
@@ -185,7 +195,7 @@ async def upload_document(
     return {
         "id": doc_id,
         "user_id": user_id,
-        "filename": file.filename,
+        "filename": safe_filename,
         "size_bytes": len(file_bytes),
         "status": "completed",
         "summary": pipeline_result["summary"],
@@ -269,11 +279,15 @@ async def delete_document(
     await db.delete(document)
     await db.commit()
 
-    # 3. Clean up external storage (Tigris/S3)
+    # 3. Clean up external storage (Tigris/S3) including backed-up vector indices
     try:
         delete_file(r2_key)
     except Exception:
         # Prevent blocking if external service has issues
+        pass
+    try:
+        delete_prefix(f"indices/{user_id}/{doc_id}/")
+    except Exception:
         pass
 
     # 4. Clean up local persistent index files
@@ -283,6 +297,16 @@ async def delete_document(
             shutil.rmtree(persist_dir)
         except Exception:
             pass
+
+    # 5. Invalidate semantic cache & user chat caches referencing this document
+    try:
+        await cache.delete_pattern(f"user:{user_id}:chats:*")
+    except Exception:
+        pass
+    try:
+        await semantic_cache.invalidate_document(str(doc_id))
+    except Exception:
+        pass
 
     invalidate_public_library()
     return
@@ -337,8 +361,8 @@ async def rename_document(
     """
     user_id = request.state.user_id
 
-    new_filename = payload.filename.strip()
-    if not new_filename:
+    new_filename = _sanitize_filename(payload.filename)
+    if not payload.filename.strip() or not new_filename:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
@@ -413,8 +437,10 @@ async def download_document(
         ).encode('utf-8')
         file_bytes = fallback_content
 
+    safe_download_name = _sanitize_filename(document.filename)
     headers = {
-        "Content-Disposition": f'attachment; filename="{document.filename}"'
+        "Content-Disposition": f'attachment; filename="{safe_download_name}"',
+        "X-Content-Type-Options": "nosniff",
     }
     return Response(content=file_bytes, media_type="application/octet-stream", headers=headers)
 
