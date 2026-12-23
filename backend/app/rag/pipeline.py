@@ -18,6 +18,7 @@ from app.rag.hybrid import (
     rerank_nodes,
 )
 from app.rag.semantic_cache import semantic_cache
+from app.rag.query_router import plan_query, format_plan_instructions
 from app.rag.text_utils import sanitize_text
 from app.storage.r2_client import delete_file, get_r2_client
 import logging
@@ -53,6 +54,42 @@ def _semantic_cache_opts(retrieval_config: dict | None) -> tuple[bool, float | N
     threshold = cfg.get("semantic_cache_threshold")
     mode = str(cfg.get("retrieval_mode") or settings.RETRIEVAL_MODE or "hybrid")
     return enabled, threshold, mode
+
+
+def _agentic_routing_opts(retrieval_config: dict | None) -> tuple[bool, int]:
+    cfg = retrieval_config or {}
+    enabled = bool(cfg.get("agentic_routing_enabled", settings.AGENTIC_ROUTING_ENABLED))
+    try:
+        max_sq = max(2, min(6, int(cfg.get("max_sub_queries", settings.AGENTIC_MAX_SUB_QUERIES))))
+    except (TypeError, ValueError):
+        max_sq = settings.AGENTIC_MAX_SUB_QUERIES
+    return enabled, max_sq
+
+
+def _dedup_subquery_nodes(tagged_nodes: list[tuple[str, object]]) -> list:
+    """Deduplicates nodes retrieved across multiple sub-queries, keeping highest score."""
+    by_text: dict[str, tuple[object, list[str]]] = {}
+    for sub_q, nws in tagged_nodes:
+        text = (nws.node.text or "").strip()
+        if not text:
+            continue
+        existing = by_text.get(text)
+        if existing is None:
+            by_text[text] = (nws, [sub_q])
+        else:
+            prev_nws, q_list = existing
+            if sub_q not in q_list:
+                q_list.append(sub_q)
+            if (nws.score or 0.0) > (prev_nws.score or 0.0):
+                by_text[text] = (nws, q_list)
+
+    merged = []
+    for nws, q_list in by_text.values():
+        if hasattr(nws.node, "metadata") and isinstance(nws.node.metadata, dict):
+            nws.node.metadata["matched_sub_queries"] = q_list
+        merged.append(nws)
+    merged.sort(key=lambda x: x.score or 0.0, reverse=True)
+    return merged
 
 
 async def _serve_semantic_cache_hit(
@@ -585,15 +622,60 @@ async def query(
                 yield event
             return
 
-    # 2. Retrieve document chunks via Hybrid Retrieval (if a document is attached)
+    # 1.75. Agentic Query Routing (v1.4): classify & optionally decompose complex inquiries
+    ar_enabled, ar_max_sq = _agentic_routing_opts(retrieval_config)
+    query_plan = await plan_query(
+        query=user_message,
+        provider=provider,
+        has_doc=bool(chat.current_doc_id),
+        web_search_enabled=web_search_enabled,
+        enabled=ar_enabled,
+        max_sub_queries=ar_max_sq,
+    )
+    yield f"data: {json.dumps({'type': 'query_plan', 'plan': query_plan})}\n\n"
+
+    doc_steps = [s for s in query_plan["steps"] if s["source"] in ("doc", "both")]
+    if not doc_steps and chat.current_doc_id:
+        doc_steps = [{"id": 1, "query": user_message, "source": "doc", "purpose": "Primary search"}]
+
+    # 2. Retrieve document chunks via Hybrid Retrieval (single fast-path or multi-step fan-out)
     nodes = None
     retrieval_meta = None
     if chat.current_doc_id:
         cfg_token = _active_retrieval_config.set(retrieval_config)
         _last_retrieval_meta.set(None)
         try:
-            nodes = retrieve_context(chat.user_id, chat.current_doc_id, user_message, top_k=5)
-            retrieval_meta = _last_retrieval_meta.get()
+            if len(doc_steps) <= 1:
+                step_q = doc_steps[0]["query"] if doc_steps else user_message
+                nodes = retrieve_context(chat.user_id, chat.current_doc_id, step_q, top_k=5)
+                retrieval_meta = _last_retrieval_meta.get()
+            else:
+                tagged: list[tuple[str, object]] = []
+                meta_list: list[dict] = []
+                for step in doc_steps:
+                    _last_retrieval_meta.set(None)
+                    try:
+                        step_nodes = retrieve_context(chat.user_id, chat.current_doc_id, step["query"], top_k=5)
+                        step_meta = _last_retrieval_meta.get()
+                        if step_meta:
+                            meta_list.append(step_meta)
+                        for sn in step_nodes:
+                            tagged.append((step["query"], sn))
+                    except ValueError as step_val_err:
+                        if str(step_val_err) == "NO_CONTENT_RETRIEVED":
+                            continue
+                        raise
+                merged_nodes = _dedup_subquery_nodes(tagged)
+                if not merged_nodes:
+                    raise ValueError("NO_CONTENT_RETRIEVED")
+                rerank_flag = (retrieval_config or {}).get("rerank_enabled")
+                nodes, multi_reranked = rerank_nodes(
+                    query=user_message,
+                    nodes=merged_nodes,
+                    top_k=5,
+                    enabled=rerank_flag,
+                )
+                retrieval_meta = _aggregate_retrieval_meta(meta_list, multi_reranked)
         except ValueError as val_err:
             if str(val_err) == "NO_CONTENT_RETRIEVED":
                 nodes = None  # No doc results — acceptable
@@ -615,13 +697,28 @@ async def query(
         finally:
             _active_retrieval_config.reset(cfg_token)
 
-    # 3. Run web search if enabled
+    # 3. Run web search if enabled (supports multi-step web sub-queries, capped at 2 calls)
     web_results = []
     system_warning = None
     if web_search_enabled:
         try:
             from app.rag.web_search import search_web
-            web_results, system_warning = search_web(user_message)
+
+            web_steps = [s["query"] for s in query_plan["steps"] if s["source"] in ("web", "both")]
+            if not web_steps:
+                web_steps = [user_message]
+            seen_urls: set[str] = set()
+            for wq in web_steps[:2]:
+                step_results, step_warning = search_web(wq)
+                if step_warning and not system_warning:
+                    system_warning = step_warning
+                for item in step_results:
+                    url = item.get("url", "")
+                    if url and url in seen_urls:
+                        continue
+                    if url:
+                        seen_urls.add(url)
+                    web_results.append(item)
         except Exception as web_err:
             logger.warning(f"Web search failed, continuing with local RAG / LLM: {web_err}")
             web_results = []
@@ -634,11 +731,11 @@ async def query(
             status_event['warning'] = system_warning
         yield f"data: {json.dumps(status_event)}\n\n"
 
-    # 4. Build prompt
+    # 4. Build prompt (include multi-step plan guidance when decomposed)
     if web_results or web_search_enabled:
-        prompt = build_prompt_with_web(user_message, nodes, web_results)
+        prompt = format_plan_instructions(query_plan) + build_prompt_with_web(user_message, nodes, web_results)
     else:
-        prompt = build_prompt(user_message, nodes)
+        prompt = format_plan_instructions(query_plan) + build_prompt(user_message, nodes)
 
     # 5. Stream LLM tokens
     from app.rag.providers import stream_gemini, stream_groq, LLMUnavailableError
@@ -804,6 +901,8 @@ async def query(
         done_payload['system_warning'] = system_warning
     if retrieval_meta:
         done_payload['retrieval'] = retrieval_meta
+    if query_plan:
+        done_payload['query_plan'] = query_plan
     yield f"data: {json.dumps(done_payload)}\n\n"
 
 
@@ -910,46 +1009,50 @@ async def query_unified(
                 yield event
             return
 
-    # 3. Retrieve and merge chunks via Hybrid Retrieval (up to 5 per document, then deduplicate & cross-doc rerank)
-    all_nodes = []
+    # 2.75. Agentic Query Routing (v1.4) for cross-document project queries
+    ar_enabled, ar_max_sq = _agentic_routing_opts(retrieval_config)
+    query_plan = await plan_query(
+        query=user_message,
+        provider=provider,
+        has_doc=True,
+        web_search_enabled=False,
+        enabled=ar_enabled,
+        max_sub_queries=ar_max_sq,
+    )
+    yield f"data: {json.dumps({'type': 'query_plan', 'plan': query_plan})}\n\n"
+    step_queries = [s["query"] for s in query_plan["steps"] if s["source"] in ("doc", "both")] or [user_message]
+
+    # 3. Retrieve and merge chunks via Hybrid Retrieval (across docs & planned sub-queries)
+    tagged_nodes: list[tuple[str, object]] = []
     retrieval_meta_list = []
     cfg_token = _active_retrieval_config.set(retrieval_config)
     try:
         for doc in active_docs:
-            _last_retrieval_meta.set(None)
-            try:
-                nodes = retrieve_context(project.user_id, doc.id, user_message, top_k=5)
-                doc_meta = _last_retrieval_meta.get()
-                if doc_meta:
-                    retrieval_meta_list.append(doc_meta)
-                for node in nodes:
-                    # Enrich node metadata so we can associate citation to the correct document
-                    node.node.metadata["document_id"] = str(doc.id)
-                    node.node.metadata["file_name"] = doc.filename
-                all_nodes.extend(nodes)
-            except ValueError as val_err:
-                if str(val_err) == "NO_CONTENT_RETRIEVED":
-                    continue
-                else:
-                    yield f"data: {json.dumps({'type': 'error', 'code': 'RETRIEVAL_ERROR', 'message': str(val_err)})}\n\n"
+            for sq in step_queries:
+                _last_retrieval_meta.set(None)
+                try:
+                    nodes = retrieve_context(project.user_id, doc.id, sq, top_k=5)
+                    doc_meta = _last_retrieval_meta.get()
+                    if doc_meta:
+                        retrieval_meta_list.append(doc_meta)
+                    for node in nodes:
+                        # Enrich node metadata so we can associate citation to the correct document
+                        node.node.metadata["document_id"] = str(doc.id)
+                        node.node.metadata["file_name"] = doc.filename
+                        tagged_nodes.append((sq, node))
+                except ValueError as val_err:
+                    if str(val_err) == "NO_CONTENT_RETRIEVED":
+                        continue
+                    else:
+                        yield f"data: {json.dumps({'type': 'error', 'code': 'RETRIEVAL_ERROR', 'message': str(val_err)})}\n\n"
+                        return
+                except Exception as exc:
+                    yield f"data: {json.dumps({'type': 'error', 'code': 'RETRIEVAL_ERROR', 'message': str(exc)})}\n\n"
                     return
-            except Exception as exc:
-                yield f"data: {json.dumps({'type': 'error', 'code': 'RETRIEVAL_ERROR', 'message': str(exc)})}\n\n"
-                return
     finally:
         _active_retrieval_config.reset(cfg_token)
 
-    # Deduplicate nodes by text to prevent identical chunks from different files or sections
-    seen_texts = set()
-    unique_nodes = []
-    for node in all_nodes:
-        text_content = node.node.text.strip()
-        if text_content not in seen_texts:
-            seen_texts.add(text_content)
-            unique_nodes.append(node)
-
-    # Sort by score descending, then cross-document cross-encoder rerank to top 5
-    unique_nodes.sort(key=lambda x: x.score or 0.0, reverse=True)
+    unique_nodes = _dedup_subquery_nodes(tagged_nodes)
     rerank_flag = (retrieval_config or {}).get("rerank_enabled")
     top_nodes, cross_doc_reranked = rerank_nodes(
         query=user_message,
@@ -964,7 +1067,7 @@ async def query_unified(
         return
 
     # 4. Build prompt
-    prompt = build_prompt(user_message, top_nodes)
+    prompt = format_plan_instructions(query_plan) + build_prompt(user_message, top_nodes)
 
     # 5. Stream LLM tokens
     from app.rag.providers import stream_gemini, stream_groq, LLMUnavailableError
@@ -1112,6 +1215,8 @@ async def query_unified(
     }
     if unified_retrieval_meta:
         done_payload['retrieval'] = unified_retrieval_meta
+    if query_plan:
+        done_payload['query_plan'] = query_plan
     yield f"data: {json.dumps(done_payload)}\n\n"
 
 
@@ -1209,53 +1314,57 @@ async def query_workspace(
                 yield event
             return
 
-    # 4. Parallel document retrieval via asyncio (each doc runs hybrid retrieval)
-    all_nodes = []
+    # 3.75. Agentic Query Routing (v1.4) for multi-document workspace queries
+    ar_enabled, ar_max_sq = _agentic_routing_opts(retrieval_config)
+    query_plan = await plan_query(
+        query=user_message,
+        provider=provider,
+        has_doc=bool(active_docs),
+        web_search_enabled=False,
+        enabled=ar_enabled,
+        max_sub_queries=ar_max_sq,
+    )
+    yield f"data: {json.dumps({'type': 'query_plan', 'plan': query_plan})}\n\n"
+    ws_step_queries = [s["query"] for s in query_plan["steps"] if s["source"] in ("doc", "both")] or [user_message]
+
+    # 4. Parallel document + sub-query retrieval via asyncio
+    tagged_nodes: list[tuple[str, object]] = []
     ws_meta_list = []
     if active_docs:
-        async def _retrieve_doc(doc):
+        async def _retrieve_doc_step(doc, sq):
             try:
                 import asyncio as _aio
-                cfg_tok = _active_retrieval_config.set(retrieval_config)
-                _last_retrieval_meta.set(None)
-                try:
-                    def _run():
-                        inner_tok = _active_retrieval_config.set(retrieval_config)
-                        _last_retrieval_meta.set(None)
-                        try:
-                            n = retrieve_context(workspace.user_id, doc.id, user_message, top_k=5)
-                            return n, _last_retrieval_meta.get()
-                        finally:
-                            _active_retrieval_config.reset(inner_tok)
 
-                    nodes, doc_meta = await _aio.to_thread(_run)
-                    for node in nodes:
-                        node.node.metadata["document_id"] = str(doc.id)
-                        node.node.metadata["file_name"] = doc.filename
-                        node.node.metadata["source_chat"] = chat_doc_map.get(str(doc.id), "Unknown Chat")
-                    return nodes, doc_meta
-                finally:
-                    _active_retrieval_config.reset(cfg_tok)
+                def _run():
+                    inner_tok = _active_retrieval_config.set(retrieval_config)
+                    _last_retrieval_meta.set(None)
+                    try:
+                        n = retrieve_context(workspace.user_id, doc.id, sq, top_k=5)
+                        return n, _last_retrieval_meta.get()
+                    finally:
+                        _active_retrieval_config.reset(inner_tok)
+
+                nodes, doc_meta = await _aio.to_thread(_run)
+                for node in nodes:
+                    node.node.metadata["document_id"] = str(doc.id)
+                    node.node.metadata["file_name"] = doc.filename
+                    node.node.metadata["source_chat"] = chat_doc_map.get(str(doc.id), "Unknown Chat")
+                return sq, nodes, doc_meta
             except ValueError:
-                return [], None
+                return sq, [], None
             except Exception:
-                return [], None
+                return sq, [], None
 
-        results = await asyncio.gather(*[_retrieve_doc(doc) for doc in active_docs])
-        for node_list, doc_meta in results:
-            all_nodes.extend(node_list)
+        results = await asyncio.gather(
+            *[_retrieve_doc_step(doc, sq) for doc in active_docs for sq in ws_step_queries]
+        )
+        for sq, node_list, doc_meta in results:
+            for n in node_list:
+                tagged_nodes.append((sq, n))
             if doc_meta:
                 ws_meta_list.append(doc_meta)
 
-    # Deduplicate and cross-document cross-encoder rerank
-    seen_texts = set()
-    unique_nodes = []
-    for node in all_nodes:
-        text_content = node.node.text.strip()
-        if text_content not in seen_texts:
-            seen_texts.add(text_content)
-            unique_nodes.append(node)
-    unique_nodes.sort(key=lambda x: x.score or 0.0, reverse=True)
+    unique_nodes = _dedup_subquery_nodes(tagged_nodes)
     ws_rerank_flag = (retrieval_config or {}).get("rerank_enabled")
     top_nodes, ws_cross_doc_reranked = rerank_nodes(
         query=user_message,
@@ -1321,7 +1430,7 @@ async def query_workspace(
     if history_context.strip():
         system_prompt += f"Relevant Conversation History:\n{history_context.strip()}\n\n"
 
-    prompt = system_prompt + f"User Inquiry: {user_message}"
+    prompt = format_plan_instructions(query_plan) + system_prompt + f"User Inquiry: {user_message}"
 
     # 7. Stream LLM tokens
     from app.rag.providers import stream_gemini, stream_groq, LLMUnavailableError
@@ -1481,4 +1590,6 @@ async def query_workspace(
     }
     if workspace_retrieval_meta:
         done_payload['retrieval'] = workspace_retrieval_meta
+    if query_plan:
+        done_payload['query_plan'] = query_plan
     yield f"data: {json.dumps(done_payload)}\n\n"

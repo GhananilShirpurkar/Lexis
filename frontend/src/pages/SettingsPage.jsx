@@ -89,6 +89,8 @@ const SettingsPage = () => {
         candidate_k: loaded.candidate_k ?? 15,
         semantic_cache_enabled: loaded.semantic_cache_enabled ?? true,
         semantic_cache_threshold: loaded.semantic_cache_threshold ?? 0.92,
+        agentic_routing_enabled: loaded.agentic_routing_enabled ?? true,
+        max_sub_queries: loaded.max_sub_queries ?? 4,
         auto_index: loaded.auto_index ?? loaded.autoIndex ?? true,
         email_notifications: loaded.email_notifications ?? loaded.emailNotifications ?? true,
         theme: loaded.theme || 'system',
@@ -117,6 +119,8 @@ const SettingsPage = () => {
         candidate_k: 15,
         semantic_cache_enabled: true,
         semantic_cache_threshold: 0.92,
+        agentic_routing_enabled: true,
+        max_sub_queries: 4,
         auto_index: true,
         email_notifications: true,
         theme: 'system',
@@ -638,6 +642,42 @@ const SettingsPage = () => {
                     onChange={v => updateSetting('rerank_enabled', v)}
                   />
                 </div>
+
+                {/* Agentic Query Routing (v1.4) */}
+                <div className="settings-field-group">
+                  <ToggleField
+                    label="Agentic Query Routing"
+                    hint="Automatically decomposes complex, multi-part, or comparative questions into targeted sub-queries. Simple questions stay on the zero-overhead fast-path."
+                    checked={settings.agentic_routing_enabled ?? true}
+                    onChange={v => updateSetting('agentic_routing_enabled', v)}
+                  />
+                </div>
+
+                {(settings.agentic_routing_enabled ?? true) && (
+                  <div className="settings-field-group">
+                    <div className="field-header flex-between">
+                      <div>
+                        <label className="field-label">Maximum Sub-Queries</label>
+                        <span className="field-help-text">Upper limit on planned search steps for complex questions.</span>
+                      </div>
+                      <span className="value-badge">Up to {settings.max_sub_queries ?? 4} steps</span>
+                    </div>
+                    <input
+                      type="range"
+                      min="2"
+                      max="6"
+                      step="1"
+                      className="custom-range-slider"
+                      value={settings.max_sub_queries ?? 4}
+                      onChange={e => updateSetting('max_sub_queries', parseInt(e.target.value))}
+                    />
+                    <div className="slider-labels flex-between">
+                      <span>Focused (2)</span>
+                      <span>Balanced (4)</span>
+                      <span>Deep (6)</span>
+                    </div>
+                  </div>
+                )}
 
                 {/* Semantic Caching (v1.3) */}
                 <div className="settings-field-group">

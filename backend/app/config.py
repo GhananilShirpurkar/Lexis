@@ -58,6 +58,11 @@ class Settings(BaseSettings):
     SEMANTIC_CACHE_TTL_SECONDS: int = 3600
     SEMANTIC_CACHE_MAX_ENTRIES_PER_SCOPE: int = 100
 
+    # Agentic Query Routing (v1.4)
+    AGENTIC_ROUTING_ENABLED: bool = True
+    AGENTIC_MAX_SUB_QUERIES: int = 4
+    AGENTIC_PLANNER_TIMEOUT_SECONDS: float = 8.0
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

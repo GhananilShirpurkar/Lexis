@@ -311,6 +311,14 @@ async def _get_user_retrieval_config(user_id: uuid.UUID, db: AsyncSession) -> di
     except (TypeError, ValueError):
         cache_threshold = settings.SEMANTIC_CACHE_THRESHOLD
 
+    try:
+        max_sub_queries = max(
+            2,
+            min(6, int(user_settings.get("max_sub_queries", settings.AGENTIC_MAX_SUB_QUERIES))),
+        )
+    except (TypeError, ValueError):
+        max_sub_queries = settings.AGENTIC_MAX_SUB_QUERIES
+
     return {
         "retrieval_mode": mode,
         "dense_weight": dense_w,
@@ -322,6 +330,10 @@ async def _get_user_retrieval_config(user_id: uuid.UUID, db: AsyncSession) -> di
             user_settings.get("semantic_cache_enabled", settings.SEMANTIC_CACHE_ENABLED)
         ),
         "semantic_cache_threshold": cache_threshold,
+        "agentic_routing_enabled": bool(
+            user_settings.get("agentic_routing_enabled", settings.AGENTIC_ROUTING_ENABLED)
+        ),
+        "max_sub_queries": max_sub_queries,
     }
 
 

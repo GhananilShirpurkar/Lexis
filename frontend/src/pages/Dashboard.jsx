@@ -444,6 +444,9 @@ const Dashboard = () => {
   const [webSearchCount, setWebSearchCount] = useState(0);
   const [retrievalMetaMap, setRetrievalMetaMap] = useState({}); // msgId -> retrieval telemetry
   const [cacheMetaMap, setCacheMetaMap] = useState({}); // msgId -> semantic cache telemetry
+  const [activeQueryPlan, setActiveQueryPlan] = useState(null); // live plan while streaming
+  const [queryPlanMap, setQueryPlanMap] = useState({}); // msgId -> query plan
+  const [expandedPlanIds, setExpandedPlanIds] = useState(new Set());
 
   // Sizing & density states
   const [fontSize, setFontSize] = useState('medium');
@@ -1227,6 +1230,8 @@ const Dashboard = () => {
               if (data.type === 'token') {
                 tempAnswer += data.content;
                 setStreamedResponse(tempAnswer);
+              } else if (data.type === 'query_plan') {
+                setActiveQueryPlan(data.plan || null);
               } else if (data.type === 'web_search_status') {
                 setWebSearchCount(data.count || 0);
                 if (data.warning) systemWarningText = data.warning;
@@ -1250,7 +1255,8 @@ const Dashboard = () => {
                   web_sources: finalWebSources,
                   system_warning: finalWarning,
                   retrieval: data.retrieval || null,
-                  cache: data.cache || null
+                  cache: data.cache || null,
+                  query_plan: data.query_plan || null
                 };
 
                 setMessages(prev => [...prev, finalAssistantMessage]);
@@ -1261,6 +1267,10 @@ const Dashboard = () => {
                 if (data.cache?.hit && data.message_id) {
                   setCacheMetaMap(prev => ({ ...prev, [data.message_id]: data.cache }));
                 }
+                if (data.query_plan && data.message_id) {
+                  setQueryPlanMap(prev => ({ ...prev, [data.message_id]: data.query_plan }));
+                }
+                setActiveQueryPlan(null);
 
                 if (finalWebSources && finalWebSources.length > 0) {
                   setWebSourcesMap(prev => {
@@ -1908,7 +1918,7 @@ const Dashboard = () => {
                       />
                     )}
 
-                    {/* Retrieval & semantic cache badges (v1.2 + v1.3 telemetry) */}
+                    {/* Retrieval, semantic cache, & query plan badges (v1.2 + v1.3 + v1.4) */}
                     {(() => {
                       const rMeta = m.role === 'assistant' && !m.is_error
                         ? (m.retrieval || (m.id && retrievalMetaMap[m.id]))
@@ -1916,7 +1926,13 @@ const Dashboard = () => {
                       const cMeta = m.role === 'assistant' && !m.is_error
                         ? (m.cache?.hit ? m.cache : (m.id && cacheMetaMap[m.id]))
                         : null;
-                      if (!rMeta && !cMeta) return null;
+                      const qPlan = m.role === 'assistant' && !m.is_error
+                        ? (m.query_plan || (m.id && queryPlanMap[m.id]))
+                        : null;
+                      const planKey = m.id || `idx_${idx}`;
+                      const isPlanExpanded = expandedPlanIds.has(planKey);
+                      const hasMultiStepPlan = qPlan && Array.isArray(qPlan.steps) && qPlan.steps.length > 1;
+                      if (!rMeta && !cMeta && !hasMultiStepPlan) return null;
                       const modeLabel = rMeta
                         ? (rMeta.mode === 'hybrid'
                             ? 'Hybrid'
@@ -1925,50 +1941,112 @@ const Dashboard = () => {
                               : 'Dense')
                         : null;
                       return (
-                        <div style={{ marginTop: '10px', display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                          {rMeta && (
+                        <div style={{ marginTop: '10px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                            {rMeta && (
+                              <div
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '6px',
+                                  padding: '2px 8px',
+                                  borderRadius: '9999px',
+                                  border: '1px solid var(--color-hairline)',
+                                  backgroundColor: 'var(--color-canvas-soft)',
+                                  color: 'var(--color-body-mid)',
+                                  fontSize: '10px',
+                                  fontFamily: 'var(--font-mono)',
+                                  letterSpacing: '0.2px',
+                                }}
+                                title={`Dense: ${rMeta.dense_count ?? 0} · BM25: ${rMeta.bm25_count ?? 0}${rMeta.reranked ? ' · Cross-Encoder Reranked' : ''}${rMeta.dense_skipped_reason ? ` · Fallback (${rMeta.dense_skipped_reason})` : ''}`}
+                              >
+                                <span>{modeLabel}</span>
+                                {rMeta.reranked && <span>· Reranked</span>}
+                              </div>
+                            )}
+                            {cMeta?.hit && (
+                              <div
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '5px',
+                                  padding: '2px 8px',
+                                  borderRadius: '9999px',
+                                  border: '1px solid rgba(16, 185, 129, 0.35)',
+                                  backgroundColor: 'rgba(16, 185, 129, 0.08)',
+                                  color: 'var(--color-accent-green)',
+                                  fontSize: '10px',
+                                  fontFamily: 'var(--font-mono)',
+                                  letterSpacing: '0.2px',
+                                }}
+                                title={`Semantic cache ${cMeta.match_type} hit · Similarity: ${Math.round((cMeta.similarity ?? 1) * 100)}% · Lookup: ${cMeta.latency_ms ?? 0}ms`}
+                              >
+                                <span>
+                                  Cached · {cMeta.match_type === 'exact'
+                                    ? 'Exact'
+                                    : `${Math.round((cMeta.similarity ?? 0) * 100)}%`}
+                                </span>
+                              </div>
+                            )}
+                            {hasMultiStepPlan && (
+                              <button
+                                type="button"
+                                onClick={() => setExpandedPlanIds(prev => {
+                                  const next = new Set(prev);
+                                  if (next.has(planKey)) next.delete(planKey);
+                                  else next.add(planKey);
+                                  return next;
+                                })}
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '5px',
+                                  padding: '2px 8px',
+                                  borderRadius: '9999px',
+                                  border: '1px solid rgba(255, 122, 23, 0.35)',
+                                  backgroundColor: 'rgba(255, 122, 23, 0.08)',
+                                  color: 'var(--color-accent-sunset)',
+                                  fontSize: '10px',
+                                  fontFamily: 'var(--font-mono)',
+                                  letterSpacing: '0.2px',
+                                  cursor: 'pointer',
+                                }}
+                                title={qPlan.reasoning || 'View multi-step query plan'}
+                              >
+                                <span>Plan · {qPlan.steps.length} steps ({qPlan.strategy})</span>
+                              </button>
+                            )}
+                          </div>
+                          {hasMultiStepPlan && isPlanExpanded && (
                             <div
                               style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '6px',
-                                padding: '2px 8px',
-                                borderRadius: '9999px',
+                                padding: '10px 12px',
+                                borderRadius: '8px',
                                 border: '1px solid var(--color-hairline)',
                                 backgroundColor: 'var(--color-canvas-soft)',
-                                color: 'var(--color-body-mid)',
-                                fontSize: '10px',
-                                fontFamily: 'var(--font-mono)',
-                                letterSpacing: '0.2px',
+                                fontSize: '11px',
+                                color: 'var(--color-body)',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: '6px',
                               }}
-                              title={`Dense: ${rMeta.dense_count ?? 0} · BM25: ${rMeta.bm25_count ?? 0}${rMeta.reranked ? ' · Cross-Encoder Reranked' : ''}${rMeta.dense_skipped_reason ? ` · Fallback (${rMeta.dense_skipped_reason})` : ''}`}
                             >
-                              <span>{modeLabel}</span>
-                              {rMeta.reranked && <span>· Reranked</span>}
-                            </div>
-                          )}
-                          {cMeta?.hit && (
-                            <div
-                              style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '5px',
-                                padding: '2px 8px',
-                                borderRadius: '9999px',
-                                border: '1px solid rgba(16, 185, 129, 0.35)',
-                                backgroundColor: 'rgba(16, 185, 129, 0.08)',
-                                color: 'var(--color-accent-green)',
-                                fontSize: '10px',
-                                fontFamily: 'var(--font-mono)',
-                                letterSpacing: '0.2px',
-                              }}
-                              title={`Semantic cache ${cMeta.match_type} hit · Similarity: ${Math.round((cMeta.similarity ?? 1) * 100)}% · Lookup: ${cMeta.latency_ms ?? 0}ms`}
-                            >
-                              <span>
-                                Cached · {cMeta.match_type === 'exact'
-                                  ? 'Exact'
-                                  : `${Math.round((cMeta.similarity ?? 0) * 100)}%`}
-                              </span>
+                              <div style={{ color: 'var(--color-body-mid)', fontFamily: 'var(--font-mono)', fontSize: '10px' }}>
+                                {qPlan.reasoning} · planner: {qPlan.planner}
+                              </div>
+                              {qPlan.steps.map((step) => (
+                                <div key={step.id} style={{ display: 'flex', alignItems: 'baseline', gap: '8px' }}>
+                                  <span style={{ color: 'var(--color-accent-sunset)', fontFamily: 'var(--font-mono)', fontSize: '10px' }}>
+                                    #{step.id}
+                                  </span>
+                                  <span style={{ flex: 1 }}>
+                                    <strong>{step.purpose}:</strong> {step.query}
+                                  </span>
+                                  <span style={{ fontSize: '9px', fontFamily: 'var(--font-mono)', color: 'var(--color-body-mid)', textTransform: 'uppercase' }}>
+                                    {step.source}
+                                  </span>
+                                </div>
+                              ))}
                             </div>
                           )}
                         </div>
@@ -2050,11 +2128,13 @@ const Dashboard = () => {
                         <div className="thinking-dot"></div>
                       </div>
                       <span style={{ fontSize: '12px', fontWeight: '700', letterSpacing: '0.5px' }}>
-                        {webSearchEnabled 
-                          ? (webSearchCount > 0 
-                              ? `WEB SEARCH COMPLETE (${webSearchCount} sources) • GENERATING RESPONSE...`
-                              : 'SEARCHING WEB & VECTOR INDEX...')
-                          : 'SEARCHING VECTOR INDEX & GENERATING RESPONSE...'}
+                        {activeQueryPlan && activeQueryPlan.steps?.length > 1
+                          ? `PLANNING ${activeQueryPlan.steps.length} SUB-QUERIES (${activeQueryPlan.strategy.toUpperCase()})...`
+                          : webSearchEnabled 
+                            ? (webSearchCount > 0 
+                                ? `WEB SEARCH COMPLETE (${webSearchCount} sources) • GENERATING RESPONSE...`
+                                : 'SEARCHING WEB & VECTOR INDEX...')
+                            : 'SEARCHING VECTOR INDEX & GENERATING RESPONSE...'}
                       </span>
                     </div>
                   </div>

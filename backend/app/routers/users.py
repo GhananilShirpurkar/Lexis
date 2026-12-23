@@ -73,6 +73,8 @@ class UserSettings(BaseModel):
     candidate_k: int = 15
     semantic_cache_enabled: bool = True
     semantic_cache_threshold: float = 0.92
+    agentic_routing_enabled: bool = True
+    max_sub_queries: int = 4
     auto_index: bool = True
     email_notifications: bool = True
     theme: str = "system"
