@@ -32,13 +32,14 @@ Unlike brittle prototype wrappers, Lexis treats document Q&A as a distributed sy
 
 | Capability | Standard / Naive RAG | **Lexis Enterprise Platform** |
 |---|---|---|
+| **Retrieval Precision** | Naive vector-only top-k search | **Hybrid Retrieval (v1.2)**: Gemini dense vectors + `BM25Okapi` sparse matching + RRF + FlashRank ONNX cross-encoder |
+| **Query Latency & Cost** | Re-runs full RAG + LLM on repeat questions | **Semantic Caching (v1.3)**: O(1) exact hash + Redis/`numpy` `float32` cosine similarity cache (no RediSearch required) |
+| **Complex Reasoning** | Single-shot query even for multi-part questions | **Agentic Query Routing (v1.4)**: Fast-path gate + Gemini/Groq JSON planner decomposing complex inquiries |
 | **Citation Grounding** | Vague hallucinations; unverified text quotes | Exact `[Page X]` token-level citations linked to verifiable excerpts |
-| **Model Availability** | Single-provider failure halts operations | Autonomous hot-fallback (**Gemini 1.5 Flash** $\leftrightarrow$ **Groq Llama 3.3**) |
-| **Data Durability** | Ephemeral indices lost on server restart | Two-tier durability: local hot memory + Tigris (S3) index snapshots |
+| **Data Durability** | Ephemeral indices lost on server restart | Two-tier durability: local hot memory + Tigris (S3) index snapshots with `retrieval_meta.json` |
 | **Context Expansion** | Confined strictly to uploaded documents | Hybrid intelligence: local document search + real-time live web search (Tavily) |
-| **Fault Tolerance** | Cascading failures on API downtime | Autonomous circuit breakers (`CLOSED → OPEN → HALF-OPEN`) on all external integrations |
-| **Observability** | Unstructured `print()` statements | Loguru JSON logging with trace correlation IDs + Langfuse LLM span monitoring |
-| **Data Governance** | Unbounded storage accumulation | Configurable document TTL with automated background purging & lifecycle alerts |
+| **Fault Tolerance** | Cascading failures on API downtime | Autonomous circuit breakers (`CLOSED → OPEN → HALF-OPEN`) on LLM, S3/Tigris, and Tavily |
+| **Data Governance** | Unbounded storage accumulation | 7-day document TTL with automated expiry purging (DB + S3 file + S3 index backup + cache) & 48h alerts |
 
 ---
 
@@ -61,20 +62,21 @@ flowchart TD
     end
 
     subgraph Intelligence ["Document Intelligence & RAG Core"]
-        PARSER["Document Ingestion\n(SentenceSplitter · Chunk Normalizer)"]
-        VECTOR["LlamaIndex Vector Engine\n(Per-Document VectorStoreIndex)"]
+        ROUTER["Agentic Query Router (v1.4)\n(Fast-Path Gate · JSON Planner · Fallback)"]
+        SEMCACHE["Semantic Cache (v1.3)\n(Exact Hash · Redis + numpy Cosine Scan)"]
+        PARSER["Document Ingestion\n(SentenceSplitter · Gemini Embeddings)"]
+        HYBRID["Hybrid Retrieval Engine (v1.2)\n(Dense Vector + BM25Okapi → RRF → FlashRank)"]
         WEB["Tavily Web Search Layer\n(Live Market & External Context)"]
-        LLM_ROUTER["Adaptive Provider Router\n(Gemini 2.5 Flash ↔ Groq Llama 3.3)"]
+        LLM_ROUTER["Provider Router\n(Gemini 2.5 Flash · Groq Llama 3.3)"]
     end
 
     subgraph Persistence ["Durability & Storage Subsystem"]
         DB[("NeonDB Serverless\nPostgreSQL · Async SQLAlchemy 2")]
-        S3["Tigris Storage Engine\n(S3-Compatible Vector Snapshot Archive)"]
+        S3["Tigris Storage Engine\n(S3-Compatible Docs & Vector Snapshots)"]
     end
 
-    subgraph Telemetry ["Observability & Governance"]
-        LANGFUSE["Langfuse Tracing\n(Span Latency · Token Counts)"]
-        APS["APScheduler Worker\n(Document TTL & Expiry Scanner)"]
+    subgraph Governance ["Lifecycle & Governance"]
+        APS["APScheduler Worker\n(12h Document TTL & Expiry Scanner)"]
     end
 
     UI <-->|"REST + Server-Sent Events"| ROUTERS
@@ -83,15 +85,19 @@ flowchart TD
     ROUTERS <--> CACHE
     ROUTERS <--> DB
     CIRCUITS --> PARSER
-    PARSER --> VECTOR
-    VECTOR <--> S3
-    VECTOR --> LLM_ROUTER
-    CIRCUITS -.-> WEB
+    PARSER --> HYBRID
+    HYBRID <--> S3
+    ROUTERS --> SEMCACHE
+    SEMCACHE <--> CACHE
+    SEMCACHE -->|"Miss"| ROUTER
+    ROUTER --> HYBRID
+    ROUTER -.-> WEB
+    HYBRID --> LLM_ROUTER
     WEB --> LLM_ROUTER
-    LLM_ROUTER -->|"Stream SSE Tokens"| SSE_CLIENT
-    LLM_ROUTER -.-> LANGFUSE
+    LLM_ROUTER -->|"Stream SSE Tokens + Telemetry"| SSE_CLIENT
     APS --> DB
     APS --> S3
+    APS --> SEMCACHE
 ```
 
 ---
@@ -100,29 +106,35 @@ flowchart TD
 
 | Decision | Chosen Approach | Trade-off & Rationale |
 |---|---|---|
-| **Index Topology** | **Per-document `VectorStoreIndex`** (`{user_id}/{doc_id}`) | Prioritizes **strict tenant/document isolation** and **O(1) TTL/deletion** (`shutil.rmtree` + S3 prefix delete) with zero metadata-filter leakage risk. Cross-document workspaces fan out `retrieve_context()` in parallel (`asyncio.gather`) across up to 4 documents and merge/re-rank the top chunks at query time. |
-| **LLM Routing** | **Gemini ↔ Groq fallback** (not OpenAI primary) | Pairs Gemini Flash's low cost and large context window with Groq's (`llama-3.3-70b-versatile`) sub-second LPU inference. Using two independent providers prevents single-vendor rate-limit/outage cascades while keeping token costs significantly lower than OpenAI GPT-4o. |
-| **Fault Tolerance** | **Rolling-window Circuit Breaker** (`deque` timestamps) | A simple failure counter accumulates sporadic errors over hours and false-trips. Evicting failures older than `rolling_window` (60s) ensures the breaker trips (`CLOSED → OPEN`) only on sustained failure bursts, then probes recovery (`HALF-OPEN → CLOSED`) after `recovery_timeout` (30s). |
-| **TTL Governance** | **In-process APScheduler** (12h interval) | Document expiration requires multi-system side effects: updating NeonDB status, deleting Tigris S3 objects, purging local `VectorStoreIndex` directories, and inserting 48h warning notifications. DB triggers cannot clean up S3/disk, and external cron adds PaaS container overhead; `AsyncIOScheduler` runs natively inside FastAPI's async lifecycle. |
+| **Hybrid Retrieval (v1.2)** | **Gemini dense + `BM25Okapi` → RRF → FlashRank ONNX** | Combines semantic recall with exact acronym/clause matching via weighted Reciprocal Rank Fusion (`k=60`), re-ranked by `ms-marco-MiniLM-L-12-v2` (~34 MB ONNX CPU model, Render-friendly). Legacy `MockEmbedding(1536)` indices degrade gracefully to BM25 via `retrieval_meta.json` compatibility checks. |
+| **Semantic Caching (v1.3)** | **Universal Redis + `numpy` `float32` cosine scan** | Works on standard Redis, Upstash, and Render without requiring RediSearch (`FT.CREATE`). Uses an O(1) normalized-query exact fast path before computing embeddings, reuses query vectors on miss, enforces per-scope LRU caps via Redis `ZSET`, and fails open with a 30s offline cooldown. |
+| **Agentic Routing (v1.4)** | **Adaptive fast-path + LLM JSON planner + heuristic fallback** | Simple questions skip planning with `<0.1ms` overhead. Complex/comparative/multi-hop or doc+web recency queries are decomposed by Gemini/Groq (8s timeout) into 2–4 targeted sub-queries, with deterministic rule-based decomposition fallback when offline or mocked. |
+| **Index Topology** | **Per-document `VectorStoreIndex`** (`{user_id}/{doc_id}`) | Prioritizes **strict tenant/document isolation** and **O(1) TTL/deletion** (`shutil.rmtree` + S3 prefix delete) with zero metadata-filter leakage risk. Cross-document workspaces fan out `retrieve_context()` in parallel (`asyncio.gather`) across up to 4 documents and cross-encoder re-rank the merged pool. |
+| **LLM Routing** | **Gemini 2.5 Flash & Groq Llama 3.3** | Pairs Gemini Flash's low cost and large context window with Groq's (`llama-3.3-70b-versatile`) sub-second LPU inference. Query planner supports cross-provider fallback; chat streaming supports selecting either provider per session. |
+| **Fault Tolerance** | **Rolling-window Circuit Breaker** (`deque` timestamps) | Evicting failures older than `rolling_window` (60s) ensures breakers trip (`CLOSED → OPEN`) only on sustained bursts, then probe recovery (`HALF-OPEN → CLOSED`) after `recovery_timeout` (30s). |
+| **TTL Governance** | **In-process APScheduler** (12h interval) | Handles multi-system expiration atomically across NeonDB, Tigris S3 original files + `indices/` backups, local vector directories, semantic cache entries, and 48h warning notifications. |
 
 ---
 
 ## 🚀 Product Capabilities
 
-### 1. Verifiable Source Citation Engine
-Every token streamed by the model is continuously grounded against indexed document chunks. Responses generate interactive `[Page X]` and `[Web N]` citation badges that expand into verbatim excerpts, proving source provenance and eliminating hallucination risk.
+### 1. Hybrid Retrieval & Cross-Encoder Re-Ranking (v1.2)
+Every query fuses **Gemini dense embeddings (`gemini-embedding-001`, 768d)** with sparse **`BM25Okapi`** keyword matching via weighted Reciprocal Rank Fusion (`RRF`), then re-ranks candidates with **FlashRank (`ms-marco-MiniLM-L-12-v2` ONNX)**. Retrieval mode (`hybrid` / `dense` / `bm25`), fusion weights, candidate pool size, and re-ranking are configurable per user in *Settings → Document Index & Search*.
 
-### 2. Autonomous Dual-Model Failover
-Configure your preferred primary model (**Google Gemini 1.5 Flash** or **Groq Llama 3.3**). If the primary provider encounters a rate limit (HTTP 429), gateway timeout (HTTP 504), or service degradation, Lexis automatically trips its circuit breaker and routes token generation to the secondary provider in real time.
+### 2. Semantic Response Caching (v1.3)
+Repeated or paraphrased questions scoped to the same `(user_id, active_doc_ids, provider, retrieval_mode)` are served from Redis via an O(1) normalized exact-match fast path or vectorized `numpy` cosine similarity scan (`float32` unit vectors). Web-search queries automatically bypass the cache; deletions, expirations, and account purges invalidate affected entries immediately. Live hit rates and a **Clear Cache** control live in Settings.
 
-### 3. Multi-Document Workspaces
-Organize research into collaborative workspaces. Query across dozens of technical papers, compliance manuals, or financial filings simultaneously. The RAG engine aggregates vector scores across multiple indices and synthesizes unified answers with cross-document cross-referencing.
+### 3. Agentic Query Routing (v1.4)
+A fast deterministic complexity classifier routes simple questions through the direct fast-path with zero extra LLM calls. Complex, comparative, multi-question, or doc+web recency queries are decomposed into targeted sub-queries (Gemini/Groq JSON planner with rule-based fallback), fanned out across documents/web sources, and displayed live via a collapsible **`Plan · N steps`** UI expander.
 
-### 4. Hybrid Live Web Augmentation
-Toggle on **Web Search Mode** to combine proprietary document knowledge with real-time web intelligence powered by Tavily. Lexis cross-validates internal documents with current market data, news, and external documentation.
+### 4. Verifiable Source Citation Engine
+Every token streamed by the model is grounded against indexed document chunks. Responses generate interactive `[Page X]` and `[Web N]` citation badges that expand into verbatim excerpts, proving source provenance and eliminating hallucination risk.
 
-### 5. Automated Document Lifecycle Governance
-Set document retention policies per file or workspace. A background scheduler scans document metadata every 12 hours, dispatches automated 48-hour expiration notices, safely purges vector indices, and deletes S3 object backups upon expiration.
+### 5. Multi-Document Workspaces & Hybrid Live Web Augmentation
+Organize up to 4 sessions into collaborative workspaces that retrieve across all member documents in parallel with cross-document re-ranking. Toggle on **Web Search Mode** to combine internal documents with live Tavily web intelligence.
+
+### 6. Automated Document Lifecycle Governance
+Documents carry a 7-day retention TTL. A background scheduler scans every 12 hours, dispatches 48-hour expiration warnings, purges local vector indices, deletes S3 originals **and** `indices/` vector backups, and invalidates semantic cache entries.
 
 ---
 
@@ -175,9 +187,29 @@ TIGRIS_SECRET_KEY=your-tigris-secret-key
 
 # ── Optional Augmentations ────────────────────────────────
 TAVILY_API_KEY=your-tavily-api-key          # Real-time web search
-LANGFUSE_PUBLIC_KEY=pk-lf-...               # LLM Observability
-LANGFUSE_SECRET_KEY=sk-lf-...
-LANGFUSE_HOST=https://cloud.langfuse.com
+
+# ── Hybrid Retrieval (v1.2) ───────────────────────────────
+HYBRID_SEARCH_ENABLED=true
+RETRIEVAL_MODE=hybrid                       # hybrid | dense | bm25
+DENSE_WEIGHT=0.5
+BM25_WEIGHT=0.5
+RRF_K=60
+RETRIEVAL_CANDIDATE_K=15
+RERANK_ENABLED=true
+RERANK_MODEL=ms-marco-MiniLM-L-12-v2
+GEMINI_EMBEDDING_MODEL=gemini-embedding-001
+GEMINI_EMBEDDING_DIM=768
+
+# ── Semantic Caching (v1.3) ───────────────────────────────
+SEMANTIC_CACHE_ENABLED=true
+SEMANTIC_CACHE_THRESHOLD=0.92
+SEMANTIC_CACHE_TTL_SECONDS=3600
+SEMANTIC_CACHE_MAX_ENTRIES_PER_SCOPE=100
+
+# ── Agentic Query Routing (v1.4) ──────────────────────────
+AGENTIC_ROUTING_ENABLED=true
+AGENTIC_MAX_SUB_QUERIES=4
+AGENTIC_PLANNER_TIMEOUT_SECONDS=8.0
 ```
 
 ### 3. Run Migrations & Start Backend
@@ -214,46 +246,52 @@ Lexis exposes a fully typed REST and Server-Sent Events (SSE) API:
 
 ### Authentication
 ```http
-POST /api/auth/register    # Register operator account
-POST /api/auth/login       # Returns JWT bearer token
-GET  /api/auth/me          # Retrieve active session metadata
+POST /auth/register    # Register operator account
+POST /auth/login       # Returns JWT bearer token
+GET  /auth/me          # Retrieve active session metadata
 ```
 
-### Document Ingestion
+### Document Ingestion & Lifecycle
 ```http
-POST /api/documents/upload
-Content-Type: multipart/form-data
+POST   /documents/upload          # Validate, sanitize, store in S3, build Hybrid Vector+BM25 index
+GET    /documents                 # List user documents
+GET    /documents/{doc_id}/download  # Authenticated attachment download (nosniff)
+DELETE /documents/{doc_id}        # Delete DB row, S3 file, S3 index backup, local index, & semantic cache
+```
 
-# Uploads file, triggers SentenceSplitter chunking, builds VectorStoreIndex, 
-# backups snapshot to Tigris S3, and returns streamable AI overview summary.
+### Semantic Cache Telemetry
+```http
+GET    /users/me/semantic-cache/stats   # Exact/semantic hits, misses, hit_rate, cached_entries, redis_connected
+DELETE /users/me/semantic-cache         # Purge all semantic cache entries for the current user
 ```
 
 ### Streaming RAG Query (Server-Sent Events)
+*(Proxied at `/api/*` by Vite dev server and Vercel in production.)*
 ```http
-POST /api/chats/{chat_id}/stream
+POST /chats/{chat_id}/messages
 Content-Type: application/json
 Authorization: Bearer <JWT_TOKEN>
 
 {
-  "prompt": "What are the core indemnification limits in Section 4.2?",
-  "model": "gemini-1.5-flash",
+  "content": "Compare indemnification caps and data security supercaps",
+  "provider": "gemini",
   "web_search": false
 }
 ```
 
 **SSE Event Stream Output:**
 ```
-event: token
-data: {"token": "Based "}
+event: message
+data: {"type": "query_plan", "plan": {"strategy": "comparative", "planner": "llm_gemini", "steps": [...]}}
 
-event: token
-data: {"token": "on Section 4.2 [Page 14], the maximum liability is capped at..."}
+event: message
+data: {"type": "web_search_status", "count": 3}
 
-event: citation
-data: {"page_number": 14, "doc_name": "master_agreement.pdf", "excerpt": "..."}
+event: message
+data: {"type": "token", "content": "Section 11.1 caps general liability... [Page 2]"}
 
-event: done
-data: {"finish_reason": "stop", "latency_ms": 482}
+event: message
+data: {"type": "done", "message_id": "...", "citations": [...], "retrieval": {"mode": "hybrid", "dense_count": 5, "bm25_count": 5, "reranked": true}, "cache": {"hit": false}, "query_plan": {...}}
 ```
 
 ---
@@ -295,10 +333,10 @@ locust -f tests/load/locustfile.py --headless -u 50 -r 10 -t 20s --host http://1
 
 ## 🛡️ Security & Enterprise Governance
 
-- **Tenant Isolation:** Document embeddings and vector indices are strictly isolated per user and per workspace. One user cannot retrieve or query another user's index files.
-- **Circuit Breakers:** Built-in `CircuitBreaker` states isolate third-party outages so failed LLM or web search calls return descriptive recovery states rather than hanging threads.
-- **Sliding-Window Rate Limiting:** IP-based and email-based rate limiters prevent brute-force attacks on authentication endpoints.
-- **Audit-Ready Structured Logs:** Loguru formats every log line as JSON, tagging requests with a unique `request_id` passed through `contextvars` and returned in the `X-Request-ID` response header.
+- **Tenant Isolation & Cache Safety:** Document embeddings, vector indices, and semantic cache keys are strictly isolated per `user_id` and active document set. All chat, message, and workspace endpoints verify database ownership **before** consulting Redis cache to prevent IDOR leakage.
+- **Upload & Download Hardening:** Document filenames are sanitized against path traversal and CRLF header injection; downloads serve `X-Content-Type-Options: nosniff`. Avatar uploads allow only verified raster formats (`PNG`/`JPEG`/`WebP`/`GIF` magic-byte checks, SVG rejected).
+- **Non-Destructive Startup & Complete Purge:** Startup performs additive `create_all(..., checkfirst=True)` (never destructive `drop_all()`), and deleting/expiring documents removes DB rows, S3 originals, S3 `indices/` vector backups, local disk indices, and Redis semantic cache entries.
+- **Circuit Breakers & Rate Limiting:** `CircuitBreaker` instances isolate LLM, S3/Tigris, and Tavily outages. Sliding-window IP and email rate limiters protect `/auth/login`.
 
 ---
 
@@ -327,9 +365,9 @@ cd frontend && npm run build
 
 - [x] **v1.0 (Core Engine):** Vector RAG, SSE streaming, multi-document workspaces, Tigris durability, circuit breakers.
 - [x] **v1.1 (Brand & Identity):** Refractive Prism vector system, xAI frontier lab design system, zero-slop UI.
-- [ ] **v1.2 (Hybrid Retrieval):** Fusion of dense vector search with sparse BM25 keyword matching + cross-encoder re-ranking.
-- [ ] **v1.3 (Semantic Caching):** Sub-millisecond response caching via Redis vector similarity for duplicate questions.
-- [ ] **v1.4 (Agentic Query Routing):** Autonomous query planner decomposing complex questions into multi-step search plans.
+- [x] **v1.2 (Hybrid Retrieval):** Fusion of dense vector search (Gemini `gemini-embedding-001`) with sparse `BM25Okapi` keyword matching + FlashRank ONNX cross-encoder re-ranking.
+- [x] **v1.3 (Semantic Caching):** Sub-millisecond exact & Redis/`numpy` `float32` cosine similarity response caching for duplicate and paraphrased questions.
+- [x] **v1.4 (Agentic Query Routing):** Adaptive fast-path gate + Gemini/Groq JSON query planner decomposing complex questions into multi-step search plans with live SSE UI.
 - [ ] **v2.0 (Multimodal Vision):** OCR table extraction and chart comprehension from multi-page PDFs.
 
 ---
