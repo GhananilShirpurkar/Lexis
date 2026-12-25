@@ -1,8 +1,8 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { User, Settings, CreditCard, LogOut } from './icons';
+import { User, Settings, CreditCard, LogOut, ChevronDown } from './icons';
 
-const ProfileDropdown = ({ user, onLogout }) => {
+const ProfileDropdown = ({ user, onLogout, variant = 'avatar', placement = 'down', collapsed = false }) => {
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
   const dropdownRef = useRef(null);
@@ -90,31 +90,62 @@ const ProfileDropdown = ({ user, onLogout }) => {
   };
 
   const userEmail = user?.email || 'user@lexis.internal';
-  const initial = userEmail[0].toUpperCase();
+  const displayName = user?.display_name || userEmail.split('@')[0];
+  const userPlan = (user?.plan || 'free').charAt(0).toUpperCase() + (user?.plan || 'free').slice(1);
+  const initial = (displayName[0] || userEmail[0] || 'U').toUpperCase();
 
   return (
     <div className="profile-dropdown-container" ref={dropdownRef}>
-      <button 
-        ref={triggerRef}
-        className="profile-avatar-btn"
-        onClick={() => setOpen(!open)}
-        aria-haspopup="menu"
-        aria-expanded={open}
-        aria-label="Account Menu"
-        title="Account Menu"
-      >
-        {user?.avatar_url || user?.avatar ? (
-          <img src={user.avatar_url || user.avatar} alt="User Avatar" className="profile-avatar-img" />
-        ) : (
-          <div className="profile-avatar-fallback">
-            {initial}
+      {variant === 'rail' ? (
+        <button
+          ref={triggerRef}
+          className="rail-profile-trigger"
+          onClick={() => setOpen(!open)}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          aria-label="Account Menu"
+          title={displayName}
+        >
+          <div className="rail-avatar-circle">
+            {user?.avatar_url || user?.avatar ? (
+              <img src={user.avatar_url || user.avatar} alt={displayName} />
+            ) : (
+              <span>{initial}</span>
+            )}
           </div>
-        )}
-      </button>
+          {!collapsed && (
+            <>
+              <div className="rail-profile-meta">
+                <span className="rail-profile-name">{displayName}</span>
+                <span className="rail-profile-plan">{userPlan} plan</span>
+              </div>
+              <ChevronDown className="icon-tiny" style={{ color: 'var(--text-tertiary)', flexShrink: 0 }} />
+            </>
+          )}
+        </button>
+      ) : (
+        <button 
+          ref={triggerRef}
+          className="profile-avatar-btn"
+          onClick={() => setOpen(!open)}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          aria-label="Account Menu"
+          title="Account Menu"
+        >
+          {user?.avatar_url || user?.avatar ? (
+            <img src={user.avatar_url || user.avatar} alt="User Avatar" className="profile-avatar-img" />
+          ) : (
+            <div className="profile-avatar-fallback">
+              {initial}
+            </div>
+          )}
+        </button>
+      )}
 
       {open && (
         <div 
-          className="profile-dropdown-panel"
+          className={`profile-dropdown-panel ${placement === 'up' ? 'placement-up' : ''}`}
           role="menu"
           aria-label="User account actions"
         >

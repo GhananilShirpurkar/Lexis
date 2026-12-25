@@ -5,18 +5,18 @@ import { useToast } from '../context/ToastContext';
 import { optimisticUpdate } from '../utils/optimistic';
 import apiClient from '../api/client';
 import { 
-  Terminal, Plus, MessageSquare, Paperclip, ArrowRight, Upload, X, Pencil,
-  FileText, AlertTriangle, Trash2, CheckCircle, ChevronLeft, ChevronRight,
+  Plus, MessageSquare, Paperclip, ArrowRight, Upload, X, Pencil,
+  FileText, AlertTriangle, Trash2, CheckCircle, ChevronRight,
   Globe, ExternalLink, FolderPlus, Folder, ChevronDown, Sparkles, LexisLogo,
-  Search
+  Search, BookOpen
 } from '../components/icons';
 
-import ProfileDropdown from '../components/ProfileDropdown';
+import AppShell from '../components/AppShell';
 import AlertsDropdown from '../components/AlertsDropdown';
 import ModelSelector from '../components/ModelSelector';
-import NavigationBar from '../components/NavigationBar';
 import SidebarNudgeBanner from '../components/SidebarNudgeBanner';
 import MessageContent from '../components/MessageContent';
+import DocumentViewerPanel from '../components/DocumentViewerPanel';
 
 const FormattedMessage = ({ content, citations, onCitationClick }) => {
   return (
@@ -42,221 +42,89 @@ const DocumentOverview = ({ activeChat, onRegenerate }) => {
   if (status === 'not_applicable') return null;
 
   return (
-    <div 
-      className="document-overview-card" 
-      style={{
-        margin: '16px 24px',
-        background: 'rgba(255, 255, 255, 0.03)',
-        backdropFilter: 'blur(12px)',
-        border: '1px solid rgba(255, 255, 255, 0.08)',
-        borderRadius: '12px',
-        padding: '16px',
-        boxShadow: '0 4px 30px rgba(0, 0, 0, 0.2)',
-        display: 'flex',
-        flexDirection: 'column',
-        gap: '12px'
-      }}
-    >
-      <div 
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          cursor: 'pointer',
-          userSelect: 'none'
-        }}
-        onClick={() => setIsCollapsed(!isCollapsed)}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-          <div 
-            style={{
-              padding: '6px',
-              borderRadius: '8px',
-              backgroundColor: 'rgba(246, 141, 31, 0.1)',
-              color: '#f68d1f',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center'
-            }}
-          >
+    <div className="doc-overview-card">
+      <div className="doc-overview-header" onClick={() => setIsCollapsed(!isCollapsed)}>
+        <div className="doc-overview-title-row">
+          <div className="doc-overview-icon">
             <FileText className="icon-small" />
           </div>
-          <div>
-            <div style={{ fontSize: '13px', fontWeight: '600', color: 'var(--color-ink)' }}>
-              Document Overview
-            </div>
+          <div style={{ minWidth: 0 }}>
+            <div className="doc-overview-title">Document Overview</div>
             {title && (
-              <div style={{ fontSize: '11px', color: 'var(--color-body-mid)', marginTop: '2px' }}>
-                AI Refined Title: <span style={{ fontWeight: '500', color: 'var(--color-ink)' }}>{title}</span>
-              </div>
+              <div className="doc-overview-subtitle">{title}</div>
             )}
           </div>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }} onClick={e => e.stopPropagation()}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }} onClick={e => e.stopPropagation()}>
           {status === 'generating' && (
-            <span 
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '4px',
-                fontSize: '11px',
-                padding: '3px 8px',
-                borderRadius: '12px',
-                backgroundColor: 'rgba(246, 141, 31, 0.15)',
-                color: '#f68d1f',
-                fontWeight: '500'
-              }}
-            >
-              <div 
-                className="pulse-dot" 
-                style={{
-                  width: '6px',
-                  height: '6px',
-                  borderRadius: '50%',
-                  backgroundColor: '#f68d1f'
-                }}
-              />
-              Generating Summary...
+            <span className="doc-overview-status generating">
+              <span className="pulse-dot" style={{ width: 6, height: 6, borderRadius: '50%', backgroundColor: 'currentColor' }} />
+              Summarizing
             </span>
           )}
           {status === 'completed' && (
-            <span 
-              style={{
-                fontSize: '11px',
-                padding: '3px 8px',
-                borderRadius: '12px',
-                backgroundColor: 'rgba(16, 185, 129, 0.15)',
-                color: 'var(--color-accent-green)',
-                fontWeight: '500'
-              }}
-            >
-              Ready
-            </span>
+            <span className="doc-overview-status completed">Ready</span>
           )}
           {status === 'failed' && (
-            <span 
-              style={{
-                fontSize: '11px',
-                padding: '3px 8px',
-                borderRadius: '12px',
-                backgroundColor: 'rgba(239, 68, 68, 0.15)',
-                color: 'var(--color-error)',
-                fontWeight: '500'
-              }}
-            >
-              Generation Failed
-            </span>
+            <span className="doc-overview-status failed">Failed</span>
           )}
           {status === 'pending' && (
-            <span 
-              style={{
-                fontSize: '11px',
-                padding: '3px 8px',
-                borderRadius: '12px',
-                backgroundColor: 'var(--color-canvas-soft)',
-                color: 'var(--color-body-mid)',
-                fontWeight: '500'
-              }}
-            >
-              Queued
-            </span>
+            <span className="doc-overview-status pending">Queued</span>
           )}
 
-          <button 
-            className="btn-ghost" 
-            style={{ padding: '4px', color: 'var(--color-body-mid)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+          <button
+            type="button"
+            className="rail-icon-btn"
             onClick={() => setIsCollapsed(!isCollapsed)}
+            aria-label={isCollapsed ? 'Expand summary' : 'Collapse summary'}
           >
-            {isCollapsed ? <ChevronDown className="icon-small" /> : <ChevronLeft className="icon-small" style={{ transform: 'rotate(-90deg)' }} />}
+            {isCollapsed ? <ChevronRight className="icon-small" /> : <ChevronDown className="icon-small" />}
           </button>
         </div>
       </div>
 
       {!isCollapsed && (
-        <div 
-          style={{
-            borderTop: '1px solid rgba(255, 255, 255, 0.06)',
-            paddingTop: '12px',
-            fontSize: '13px',
-            lineHeight: '1.6',
-            color: 'var(--color-body)'
-          }}
-        >
+        <div className="doc-overview-body">
           {status === 'generating' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              <div style={{ height: '14px', width: '100%', background: 'rgba(255,255,255,0.06)', borderRadius: '4px', animation: 'skeleton-pulse 1.5s infinite' }}></div>
-              <div style={{ height: '14px', width: '85%', background: 'rgba(255,255,255,0.06)', borderRadius: '4px', animation: 'skeleton-pulse 1.5s infinite' }}></div>
-              <div style={{ height: '14px', width: '60%', background: 'rgba(255,255,255,0.06)', borderRadius: '4px', animation: 'skeleton-pulse 1.5s infinite' }}></div>
+              <div className="skeleton" style={{ height: '13px', width: '100%' }} />
+              <div className="skeleton" style={{ height: '13px', width: '85%' }} />
+              <div className="skeleton" style={{ height: '13px', width: '60%' }} />
             </div>
           )}
           {status === 'pending' && (
-            <div style={{ color: 'var(--color-body-mid)', fontStyle: 'italic' }}>
-              Summary request has been queued and will begin shortly...
+            <div style={{ color: 'var(--text-tertiary)' }}>
+              Summary queued and starting shortly...
             </div>
           )}
           {status === 'failed' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              <div style={{ color: 'var(--color-error)' }}>
-                {summary || "An error occurred while generating the document overview summary."}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <div style={{ color: 'var(--status-danger)' }}>
+                {summary || 'An error occurred while generating the document overview summary.'}
               </div>
-              <button 
-                className="btn-ghost"
-                onClick={onRegenerate}
-                style={{
-                  alignSelf: 'flex-start',
-                  fontSize: '12px',
-                  padding: '6px 12px',
-                  borderRadius: '6px',
-                  backgroundColor: 'rgba(255, 255, 255, 0.05)',
-                  border: '1px solid rgba(255, 255, 255, 0.1)',
-                  color: 'var(--color-ink)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '6px'
-                }}
-              >
+              <button type="button" className="doc-overview-action" style={{ alignSelf: 'flex-start' }} onClick={onRegenerate}>
                 <Sparkles className="icon-tiny" />
-                Retry Summary Generation
+                Retry summary
               </button>
             </div>
           )}
           {status === 'completed' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-              <div style={{ whiteSpace: 'pre-wrap', color: 'var(--color-body)' }}>{summary}</div>
-              <div 
-                style={{ 
-                  display: 'flex', 
-                  justifyContent: 'space-between', 
-                  alignItems: 'center', 
-                  borderTop: '1px solid rgba(255,255,255,0.04)',
-                  paddingTop: '10px',
-                  marginTop: '4px'
-                }}
-              >
-                <span style={{ fontSize: '11px', color: 'var(--color-body-mid)' }}>
-                  Auto-named based on analyzed themes.
-                </span>
-                <button 
-                  className="btn-ghost"
+            <>
+              <div style={{ whiteSpace: 'pre-wrap' }}>{summary}</div>
+              <div className="doc-overview-footer">
+                <span>Generated from document themes</span>
+                <button
+                  type="button"
+                  className="doc-overview-action"
                   onClick={(e) => { e.stopPropagation(); onRegenerate(); }}
-                  style={{
-                    fontSize: '11px',
-                    padding: '4px 8px',
-                    borderRadius: '4px',
-                    color: 'var(--color-body-mid)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '4px',
-                    cursor: 'pointer'
-                  }}
-                  title="Regenerate the overview summary and chat title using LLM"
+                  title="Regenerate summary and chat title"
                 >
                   <Sparkles className="icon-tiny" />
                   Regenerate
                 </button>
               </div>
-            </div>
+            </>
           )}
         </div>
       )}
@@ -417,6 +285,25 @@ const Dashboard = () => {
 
   // Right panel citation state
   const [citationPanel, setCitationPanel] = useState(null); // null or citation object
+  const [docViewerOpen, setDocViewerOpen] = useState(false);
+  const [docViewerTab, setDocViewerTab] = useState('document'); // 'document' | 'summary' | 'source'
+
+  const openCitationViewer = (cit) => {
+    setCitationPanel(cit);
+    setDocViewerTab('source');
+    setDocViewerOpen(true);
+  };
+
+  const toggleDocViewer = () => {
+    if (docViewerOpen) {
+      setDocViewerOpen(false);
+    } else {
+      if (docViewerTab === 'source' && !citationPanel) {
+        setDocViewerTab('document');
+      }
+      setDocViewerOpen(true);
+    }
+  };
 
   // Form states
   const [queryText, setQueryText] = useState('');
@@ -777,6 +664,10 @@ const Dashboard = () => {
     setCitations([]);
     setStreamedResponse('');
     setCitationPanel(null);
+    setDocViewerTab('document');
+    if (!chat?.current_doc_id) {
+      setDocViewerOpen(false);
+    }
 
     if (chat.isOptimistic) return;
 
@@ -1335,100 +1226,70 @@ const Dashboard = () => {
     }
   };
 
-  return (
-    <div className="app-shell">
-      <NavigationBar 
-        currentModel={provider} 
-        onModelChange={setProvider} 
-        customNotifications={notifications}
-        onCustomDismiss={handleDismissNotification}
-        sidebarOpen={sidebarOpen}
-        onToggleSidebar={() => setSidebarOpen(!sidebarOpen)}
-      />
+  const activeDocType = activeChat ? getChatDocType(activeChat) : null;
 
-      <div className={`workspace-layout ${activeChat ? 'has-active-chat' : ''}`}>
-        {/* Mobile sidebar backdrop */}
-        {sidebarOpen && (
-          <div 
-            className="sidebar-mobile-backdrop md:hidden"
-            onClick={() => setSidebarOpen(false)}
-            aria-hidden="true"
-            style={{
-              position: 'fixed',
-              inset: 0,
-              top: '60px',
-              backgroundColor: 'rgba(0, 0, 0, 0.4)',
-              backdropFilter: 'blur(2px)',
-              zIndex: 85,
-            }}
-          />
+  const sidebarContent = (
+    <>
+      <div className="rail-actions">
+        <button
+          ref={newChatBtnRef}
+          type="button"
+          className="rail-new-btn"
+          onClick={handleCreateChat}
+          title="New session (⌘N)"
+        >
+          <span className="rail-new-btn-label">
+            <Plus className="icon-small" />
+            {sidebarOpen && <span>New session</span>}
+          </span>
+          {sidebarOpen && <kbd className="rail-kbd">⌘N</kbd>}
+        </button>
+        <button
+          type="button"
+          className="rail-ws-btn"
+          onClick={() => {
+            setWorkspaceName('');
+            setSelectedChatIds([]);
+            setShowCreateWorkspaceModal(true);
+          }}
+          title="Create workspace"
+          aria-label="Create workspace"
+        >
+          <FolderPlus className="icon-small" />
+        </button>
+      </div>
+
+      {sidebarOpen && (
+        <div className="rail-search">
+          <Search className="rail-search-icon" />
+          <input
+            ref={sidebarSearchInputRef}
+              type="text"
+              className="rail-search-input"
+              placeholder="Search sessions..."
+              value={sidebarSearchQuery}
+              onChange={(e) => setSidebarSearchQuery(e.target.value)}
+            />
+            {sidebarSearchQuery ? (
+              <button
+                type="button"
+                className="rail-search-clear"
+                onClick={() => setSidebarSearchQuery('')}
+                title="Clear search"
+              >
+                <X className="icon-tiny" />
+              </button>
+            ) : (
+              <kbd className="rail-kbd">⌘K</kbd>
+            )}
+          </div>
         )}
 
-        <aside className={`sidebar-panel ${sidebarOpen ? 'open-mobile' : 'collapsed'}`}>
-          <div className="sidebar-section-header">
-            <span>{sidebarOpen && "Sessions"}</span>
-            <button className="btn-ghost" onClick={() => setSidebarOpen(!sidebarOpen)} title="Toggle Rail">
-              {sidebarOpen ? <ChevronLeft className="icon" /> : <ChevronRight className="icon" />}
-            </button>
-          </div>
+        {sidebarOpen && <SidebarNudgeBanner />}
 
-          <div className="sidebar-actions-row">
-            <button 
-              ref={newChatBtnRef} 
-              className="sidebar-action-btn primary" 
-              onClick={handleCreateChat} 
-              title="New Session (⌘N)"
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                <Plus className="icon-small" />
-                {sidebarOpen && <span>New Session</span>}
-              </div>
-              {sidebarOpen && <kbd className="sidebar-shortcut-kbd">⌘N</kbd>}
-            </button>
-            <button 
-              className="sidebar-action-btn secondary" 
-              onClick={() => {
-                setWorkspaceName('');
-                setSelectedChatIds([]);
-                setShowCreateWorkspaceModal(true);
-              }}
-              title="Create Workspace"
-              aria-label="Create Workspace"
-            >
-              <FolderPlus className="icon-small" />
-            </button>
-          </div>
-
-          {sidebarOpen && (
-            <div className="sidebar-search-box">
-              <Search className="icon-tiny sidebar-search-icon" />
-              <input
-                ref={sidebarSearchInputRef}
-                type="text"
-                className="sidebar-search-input"
-                placeholder="Search sessions... (⌘K)"
-                value={sidebarSearchQuery}
-                onChange={(e) => setSidebarSearchQuery(e.target.value)}
-              />
-              {sidebarSearchQuery ? (
-                <button
-                  type="button"
-                  className="sidebar-search-clear"
-                  onClick={() => setSidebarSearchQuery('')}
-                  title="Clear search"
-                >
-                  <X className="icon-tiny" />
-                </button>
-              ) : (
-                <kbd className="sidebar-search-kbd">⌘K</kbd>
-              )}
-            </div>
-          )}
-
-          {sidebarOpen && <SidebarNudgeBanner />}
-
-          {sidebarOpen && (
-            <div ref={sidebarSessionListRef} className="sidebar-session-list">
+        {sidebarOpen && (
+          <div ref={sidebarSessionListRef} className="rail-scroll">
+            <div>
               {(() => {
                 const nonWorkspaceChats = chats.filter(c => !c.is_workspace_chat);
                 const displayedChats = sidebarSearchQuery.trim()
@@ -1442,322 +1303,294 @@ const Dashboard = () => {
 
                 if (displayedChats.length === 0) {
                   return (
-                    <div className="sidebar-empty">
+                    <div className="rail-empty">
                       {sidebarSearchQuery.trim()
                         ? `No sessions matching "${sidebarSearchQuery}"`
-                        : 'No sessions yet. Start with "+ New Session" above.'}
+                        : 'No sessions yet. Start one with New session.'}
                     </div>
                   );
                 }
 
                 return groupChatsByPeriod(displayedChats).map(group => (
-                  <div key={group.title} className="sidebar-group">
-                    <div className="sidebar-group-label">{group.title}</div>
-                    <div className="sidebar-group-items">
-                      {group.items.map(chat => {
-                        const docType = getChatDocType(chat);
-                        return (
-                          <div
-                            key={chat.id}
-                            className={`sidebar-session-item ${activeChat?.id === chat.id ? 'active' : ''} ${chat.isOptimistic ? 'is-optimistic' : ''} sidebar-session-item-hoverable`}
-                            onClick={() => renamingChatId !== chat.id && selectChat(chat)}
-                          >
-                            {renamingChatId === chat.id ? (
-                              <form
-                                onSubmit={(e) => handleSidebarRename(chat, e)}
-                                style={{ flex: 1, display: 'flex', gap: '4px', alignItems: 'center' }}
-                                onClick={e => e.stopPropagation()}
-                              >
-                                <input
-                                  autoFocus
-                                  className="text-input"
-                                  value={renamingValue}
-                                  onChange={e => setRenamingValue(e.target.value)}
-                                  maxLength={60}
-                                  style={{ flex: 1, height: '26px', fontSize: '12px', padding: '2px 8px' }}
-                                  onBlur={() => setRenamingChatId(null)}
-                                  onKeyDown={e => e.key === 'Escape' && setRenamingChatId(null)}
-                                />
-                                <button type="submit" className="btn-ghost" style={{ color: 'var(--color-accent-green)', padding: '2px' }} title="Save">✓</button>
-                              </form>
-                            ) : (
-                              <>
-                                {docType ? (
-                                  <FileText className={`icon-small session-item-icon session-doc-icon ${docType.toLowerCase()}`} />
-                                ) : (
-                                  <MessageSquare className="icon-small session-item-icon" />
-                                )}
-                                <div className="session-item-content">
-                                  <div className="session-item-header-row">
-                                    <div className="session-item-name">{getChatTitle(chat)}</div>
-                                    {docType && (
-                                      <span className={`session-doc-badge ${docType.toLowerCase()}`}>
-                                        {docType}
-                                      </span>
-                                    )}
-                                  </div>
-                                  {chat.created_at && (
-                                    <div className="session-item-time">
-                                      {formatRelativeTime(chat.created_at)}
-                                    </div>
-                                  )}
+                  <div key={group.title} className="rail-group">
+                    <div className="rail-group-title">{group.title}</div>
+                    {group.items.map(chat => {
+                      const docType = getChatDocType(chat);
+                      return (
+                        <div
+                          key={chat.id}
+                          className={`rail-session-row ${activeChat?.id === chat.id ? 'active' : ''} ${chat.isOptimistic ? 'is-optimistic' : ''}`}
+                          onClick={() => renamingChatId !== chat.id && selectChat(chat)}
+                        >
+                          {renamingChatId === chat.id ? (
+                            <form
+                              onSubmit={(e) => handleSidebarRename(chat, e)}
+                              style={{ flex: 1, display: 'flex', gap: '4px', alignItems: 'center' }}
+                              onClick={e => e.stopPropagation()}
+                            >
+                              <input
+                                autoFocus
+                                className="rail-search-input"
+                                value={renamingValue}
+                                onChange={e => setRenamingValue(e.target.value)}
+                                maxLength={60}
+                                style={{ height: '24px', padding: '0 6px' }}
+                                onBlur={() => setRenamingChatId(null)}
+                                onKeyDown={e => e.key === 'Escape' && setRenamingChatId(null)}
+                              />
+                              <button type="submit" className="rail-row-btn" style={{ color: 'var(--status-success)' }} title="Save">✓</button>
+                            </form>
+                          ) : (
+                            <>
+                              {docType ? (
+                                <FileText className="rail-session-icon" />
+                              ) : (
+                                <MessageSquare className="rail-session-icon" />
+                              )}
+                              <span className="rail-session-title">{getChatTitle(chat)}</span>
+                              {docType && !chat.isOptimistic && (
+                                <span className="rail-session-doc-tag">{docType}</span>
+                              )}
+                              {chat.isOptimistic ? (
+                                <span className="rail-session-doc-tag">...</span>
+                              ) : (
+                                <div className="rail-row-actions">
+                                  <button
+                                    type="button"
+                                    className="rail-row-btn"
+                                    onClick={(e) => startSidebarRename(chat, e)}
+                                    title="Rename"
+                                  >
+                                    <Pencil className="icon-tiny" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="rail-row-btn danger"
+                                    onClick={(e) => onRequestDeleteChat(chat, e)}
+                                    title="Delete"
+                                  >
+                                    <Trash2 className="icon-tiny" />
+                                  </button>
                                 </div>
-                                {chat.isOptimistic ? (
-                                  <span className="session-item-optimistic">creating...</span>
-                                ) : (
-                                  <div className="sidebar-item-actions">
-                                    <button
-                                      className="sidebar-item-action-btn"
-                                      onClick={(e) => startSidebarRename(chat, e)}
-                                      title="Rename"
-                                    >
-                                      <Pencil className="icon-tiny" />
-                                    </button>
-                                    <button
-                                      className="sidebar-item-action-btn delete"
-                                      onClick={(e) => onRequestDeleteChat(chat, e)}
-                                      title="Delete"
-                                    >
-                                      <Trash2 className="icon-tiny" />
-                                    </button>
-                                  </div>
-                                )}
-                              </>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 ));
               })()}
             </div>
-          )}
 
-          {sidebarOpen && (
-            <div className="sidebar-workspaces-section">
-              <div className="sidebar-section-header">
-                <span style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-xs)' }}>
-                  <FolderPlus className="icon-small" /> WORKSPACES ({workspaces.length})
-                </span>
-                {workspaces.length > 0 && (
-                  <button 
-                    className="btn-ghost" 
-                    onClick={() => {
-                      setWorkspaceName('');
-                      setSelectedChatIds([]);
-                      setShowCreateWorkspaceModal(true);
-                    }}
-                    title="Create Workspace"
-                    style={{ padding: '2px 4px', color: 'var(--color-body-mid)' }}
-                  >
-                    <Plus className="icon-tiny" />
-                  </button>
-                )}
+            <div className="rail-workspaces">
+              <div className="rail-section-label">
+                <span>Workspaces ({workspaces.length})</span>
+                <button
+                  type="button"
+                  className="rail-row-btn"
+                  onClick={() => {
+                    setWorkspaceName('');
+                    setSelectedChatIds([]);
+                    setShowCreateWorkspaceModal(true);
+                  }}
+                  title="Create workspace"
+                >
+                  <Plus className="icon-tiny" />
+                </button>
               </div>
 
               {workspaces.length === 0 ? (
-                <div className="sidebar-workspace-feature-card">
-                  <div className="workspace-feature-header">
-                    <div className="workspace-feature-icon-box">
-                      <Folder className="icon-small" />
-                    </div>
-                    <div className="workspace-feature-text">
-                      <div className="workspace-feature-title">Multi-Doc Synthesis</div>
-                      <div className="workspace-feature-desc">
-                        Cross-reference and analyze up to 4 documents in a shared intelligence context.
-                      </div>
-                    </div>
-                  </div>
-                  <button 
-                    type="button" 
-                    className="workspace-feature-btn"
-                    onClick={() => {
-                      setWorkspaceName('');
-                      setSelectedChatIds([]);
-                      setShowCreateWorkspaceModal(true);
-                    }}
-                  >
-                    <Plus className="icon-tiny" />
-                    <span>Create Workspace</span>
-                  </button>
-                </div>
-              ) : (
-                <div className="sidebar-session-list" style={{ marginTop: 'var(--space-xs)' }}>
-                  {workspaces.map(ws => {
-                    const isCollapsed = collapsedWorkspaces.has(ws.id);
-                    const toggleCollapse = () => {
-                      setCollapsedWorkspaces(prev => {
-                        const next = new Set(prev);
-                        if (next.has(ws.id)) next.delete(ws.id);
-                        else next.add(ws.id);
-                        return next;
-                      });
-                    };
-
-                    return (
-                      <div key={ws.id} style={{ marginBottom: 'var(--space-xs)', border: '1px solid var(--color-hairline)', borderRadius: 'var(--radius-sm)', backgroundColor: 'var(--color-canvas-soft)', overflow: 'hidden' }}>
-                        <div 
-                          style={{ padding: '8px 12px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', cursor: 'pointer', backgroundColor: 'rgba(255,255,255,0.02)' }}
-                          onClick={toggleCollapse}
-                        >
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-xs)', fontSize: '13px', color: 'var(--color-ink)', fontWeight: 400 }}>
-                            <Folder className="icon-small" style={{ color: 'var(--color-body-mid)' }} />
-                            <span>{ws.name}</span>
-                            <span style={{ fontSize: '11px', color: 'var(--color-body-mid)' }}>({ws.member_chats?.length || 0}/4)</span>
-                          </div>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-xxs)' }} onClick={e => e.stopPropagation()}>
-                            <button 
-                              className="btn-ghost"
-                              style={{ padding: '2px 4px', color: 'var(--color-body-mid)' }}
-                              onClick={() => {
-                                setShowEditWorkspaceModal(ws);
-                                setWorkspaceName(ws.name);
-                                setSelectedChatIds(ws.member_chats?.map(c => c.id) || []);
-                              }}
-                              title="Edit Workspace"
-                            >
-                              <Pencil className="icon-tiny" />
-                            </button>
-                            <button 
-                              className="btn-ghost"
-                              style={{ padding: '2px 4px', color: 'var(--color-error)' }}
-                              onClick={() => handleDeleteWorkspace(ws.id)}
-                              title="Delete Workspace"
-                            >
-                              <Trash2 className="icon-tiny" />
-                            </button>
-                            <button className="btn-ghost" style={{ padding: '2px', color: 'var(--color-body-mid)' }} onClick={toggleCollapse}>
-                              {isCollapsed ? <ChevronRight className="icon-tiny" /> : <ChevronDown className="icon-tiny" />}
-                            </button>
-                          </div>
-                        </div>
-
-                        {!isCollapsed && (
-                          <div style={{ padding: '4px 6px', borderTop: '1px solid var(--color-hairline)', display: 'flex', flexDirection: 'column', gap: '2px' }}>
-                            {ws.workspace_chat && (
-                              <div 
-                                className={`sidebar-session-item ${activeChat?.id === ws.workspace_chat.id ? 'active' : ''}`}
-                                style={{ margin: '2px 0', borderLeft: '2px solid var(--color-primary)' }}
-                                onClick={() => selectChat(ws.workspace_chat)}
-                              >
-                                <Sparkles className="icon-small" style={{ color: 'var(--color-ink)' }} />
-                                <span className="session-item-name" style={{ color: 'var(--color-ink)' }}>
-                                  {getChatTitle(ws.workspace_chat)}
-                                </span>
-                              </div>
-                            )}
-
-                            {ws.member_chats?.map(mChat => (
-                              <div 
-                                key={mChat.id}
-                                className={`sidebar-session-item ${activeChat?.id === mChat.id ? 'active' : ''}`}
-                                style={{ paddingLeft: '20px', fontSize: '12px' }}
-                                onClick={() => selectChat(mChat)}
-                              >
-                                <FileText className="icon-tiny" style={{ color: 'var(--color-body-mid)' }} />
-                                <span className="session-item-name">{getChatTitle(mChat)}</span>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          )}
-
-        </aside>
-
-        <main className="main-content-area">
-          {/* Header Bar - only when active with messages or document */}
-          {(!(!activeChat?.current_doc_id && messages.length === 0 && !streamedResponse)) && (
-            <div className="section-label-bar">
-              {activeChat && (
-                <button 
-                  type="button" 
-                  className="btn-ghost mobile-back-btn md:hidden"
-                  onClick={() => setActiveChat(null)}
-                  title="Back to session list"
-                  aria-label="Back to session list"
-                  style={{ marginRight: '8px', padding: '4px', color: 'var(--color-ink)', display: 'flex', alignItems: 'center' }}
+                <button
+                  type="button"
+                  className="rail-ws-empty"
+                  onClick={() => {
+                    setWorkspaceName('');
+                    setSelectedChatIds([]);
+                    setShowCreateWorkspaceModal(true);
+                  }}
                 >
-                  <ChevronLeft className="icon" />
+                  <FolderPlus className="icon-small" />
+                  <span>Combine up to 4 documents</span>
                 </button>
+              ) : (
+                workspaces.map(ws => {
+                  const isCollapsed = collapsedWorkspaces.has(ws.id);
+                  const toggleCollapse = () => {
+                    setCollapsedWorkspaces(prev => {
+                      const next = new Set(prev);
+                      if (next.has(ws.id)) next.delete(ws.id);
+                      else next.add(ws.id);
+                      return next;
+                    });
+                  };
+
+                  return (
+                    <div key={ws.id} className="rail-ws-group">
+                      <div className="rail-ws-header" onClick={toggleCollapse}>
+                        <div className="rail-ws-header-left">
+                          <Folder className="rail-session-icon" />
+                          <span className="rail-session-title">{ws.name}</span>
+                          <span className="rail-ws-count">{ws.member_chats?.length || 0}/4</span>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 2 }} onClick={e => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            className="rail-row-btn"
+                            onClick={() => {
+                              setShowEditWorkspaceModal(ws);
+                              setWorkspaceName(ws.name);
+                              setSelectedChatIds(ws.member_chats?.map(c => c.id) || []);
+                            }}
+                            title="Edit workspace"
+                          >
+                            <Pencil className="icon-tiny" />
+                          </button>
+                          <button
+                            type="button"
+                            className="rail-row-btn danger"
+                            onClick={() => handleDeleteWorkspace(ws.id)}
+                            title="Delete workspace"
+                          >
+                            <Trash2 className="icon-tiny" />
+                          </button>
+                          <button type="button" className="rail-row-btn" onClick={toggleCollapse}>
+                            {isCollapsed ? <ChevronRight className="icon-tiny" /> : <ChevronDown className="icon-tiny" />}
+                          </button>
+                        </div>
+                      </div>
+
+                      {!isCollapsed && (
+                        <div className="rail-ws-children">
+                          {ws.workspace_chat && (
+                            <div
+                              className={`rail-session-row ${activeChat?.id === ws.workspace_chat.id ? 'active' : ''}`}
+                              onClick={() => selectChat(ws.workspace_chat)}
+                            >
+                              <Sparkles className="rail-session-icon" style={{ color: 'var(--accent)' }} />
+                              <span className="rail-session-title">{getChatTitle(ws.workspace_chat)}</span>
+                            </div>
+                          )}
+                          {ws.member_chats?.map(mChat => (
+                            <div
+                              key={mChat.id}
+                              className={`rail-session-row ${activeChat?.id === mChat.id ? 'active' : ''}`}
+                              onClick={() => selectChat(mChat)}
+                            >
+                              <FileText className="rail-session-icon" />
+                              <span className="rail-session-title">{getChatTitle(mChat)}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
               )}
-              <div className="label-title" style={{ overflow: 'hidden' }}>
-                <span style={{
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                  maxWidth: '100%',
-                  fontFamily: 'var(--font-sans)',
-                  fontWeight: 400,
-                  fontSize: '14px',
-                  letterSpacing: 0,
-                  textTransform: 'none',
-                  color: 'var(--color-ink)',
-                }}>
-                  {activeChat ? getChatTitle(activeChat) : 'New Session'}
-                </span>
-              </div>
             </div>
-          )}
+          </div>
+        )}
+    </>
+  );
 
-          <input 
-            type="file" 
-            ref={fileInputRef} 
-            style={{ display: 'none' }} 
-            onChange={handleFileUpload}
-            accept=".pdf,.docx,.doc,.xlsx,.xls,.pptx,.ppt,.md,.html,.htm,.txt"
-          />
+  const uploadBanners = (
+    <>
+      <input 
+        type="file" 
+        ref={fileInputRef} 
+        style={{ display: 'none' }} 
+        onChange={handleFileUpload}
+        accept=".pdf,.docx,.doc,.xlsx,.xls,.pptx,.ppt,.md,.html,.htm,.txt"
+      />
 
-          {isUploading && (
-            <div style={{ padding: '12px 24px', backgroundColor: 'var(--color-canvas-soft)', color: 'var(--color-body)', display: 'flex', alignItems: 'center', gap: '12px', fontSize: '12px', borderBottom: '1px solid var(--color-hairline)' }}>
-              <div className="spinner"></div>
-              <span>Indexing document — building vector embeddings...</span>
-            </div>
-          )}
+      {isUploading && (
+        <div className="status-banner info">
+          <div className="status-banner-left">
+            <div className="spinner"></div>
+            <span>Indexing document — building vector embeddings...</span>
+          </div>
+        </div>
+      )}
 
-          {uploadError && (
-            <div style={{ padding: '10px 24px', backgroundColor: 'rgba(239,68,68,0.08)', color: 'var(--color-error)', borderBottom: '1px solid rgba(239,68,68,0.25)', fontWeight: '500', fontSize: '12px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <AlertTriangle className="icon-small" />
-                <span>Upload failed: {uploadError}</span>
-              </div>
+      {uploadError && (
+        <div className="status-banner error">
+          <div className="status-banner-left">
+            <AlertTriangle className="icon-small" />
+            <span>Upload failed: {uploadError}</span>
+          </div>
+          <button type="button" className="status-banner-dismiss" onClick={() => setUploadError('')} aria-label="Dismiss upload error">
+            <X className="icon-small" />
+          </button>
+        </div>
+      )}
+
+      {uploadSuccess && (
+        <div className="status-banner success">
+          <div className="status-banner-left">
+            <CheckCircle className="icon-small" />
+            <span>Document indexed: {uploadSuccess}</span>
+          </div>
+          <button type="button" className="status-banner-dismiss" onClick={() => setUploadSuccess('')} aria-label="Dismiss upload success">
+            <X className="icon-small" />
+          </button>
+        </div>
+      )}
+    </>
+  );
+
+  const citationDrawer = (
+    <DocumentViewerPanel
+      open={docViewerOpen}
+      activeTab={docViewerTab}
+      onTabChange={setDocViewerTab}
+      onClose={() => setDocViewerOpen(false)}
+      docId={activeChat?.current_doc_id || null}
+      activeChat={activeChat}
+      citation={citationPanel}
+      onRegenerateSummary={handleRegenerateSummary}
+    />
+  );
+
+  return (
+    <>
+      <AppShell
+        title={activeChat ? getChatTitle(activeChat) : 'Research'}
+        titleBadge={
+          activeDocType ? (
+            <span className="workspace-topbar-doc-pill">
+              <FileText className="icon-tiny" />
+              {activeDocType}
+            </span>
+          ) : null
+        }
+        headerRight={
+          <>
+            {activeChat?.current_doc_id && (
               <button
                 type="button"
-                onClick={() => setUploadError('')}
-                style={{ background: 'transparent', border: 'none', color: 'inherit', cursor: 'pointer', padding: '2px 6px', fontSize: '14px', lineHeight: 1, opacity: 0.7, borderRadius: '4px' }}
-                title="Dismiss"
-                aria-label="Dismiss upload error"
+                className={`topbar-doc-toggle ${docViewerOpen ? 'active' : ''}`}
+                onClick={toggleDocViewer}
+                title={docViewerOpen ? 'Hide document viewer' : 'Open document viewer'}
+                aria-pressed={docViewerOpen}
               >
-                ✕
+                <BookOpen className="icon-small" />
+                <span>Document</span>
               </button>
-            </div>
-          )}
+            )}
+            <ModelSelector currentModelValue={provider} onChange={setProvider} />
+            <AlertsDropdown notifications={notifications} onDismiss={handleDismissNotification} />
+          </>
+        }
+        sidebarContent={sidebarContent}
+        sidebarOpen={sidebarOpen}
+        onToggleSidebar={() => setSidebarOpen(!sidebarOpen)}
+        onBrandClick={() => setActiveChat(null)}
+        banners={uploadBanners}
+        rightPanel={citationDrawer}
+        scrollable={false}
+      >
 
-          {uploadSuccess && (
-            <div style={{ padding: '10px 24px', backgroundColor: 'rgba(16,185,129,0.08)', color: 'var(--color-accent-green)', borderBottom: '1px solid rgba(16,185,129,0.25)', fontSize: '12px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <CheckCircle className="icon-small" />
-                <span>Document indexed: {uploadSuccess}</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setUploadSuccess('')}
-                style={{ background: 'transparent', border: 'none', color: 'inherit', cursor: 'pointer', padding: '2px 6px', fontSize: '14px', lineHeight: 1, opacity: 0.7, borderRadius: '4px' }}
-                title="Dismiss"
-                aria-label="Dismiss upload success"
-              >
-                ✕
-              </button>
-            </div>
-          )}
-
-          {/* 1. Empty State: Centered Research Hub (Claude / Perplexity style) */}
+        {/* 1. Empty State: Centered Research Hub */}
           {!activeChat?.current_doc_id && messages.length === 0 && !streamedResponse ? (
             <div className="central-research-hub">
               <div className="central-hub-brand">
@@ -1914,7 +1747,7 @@ const Dashboard = () => {
                       <FormattedMessage 
                         content={m.content} 
                         citations={m.citations} 
-                        onCitationClick={(cit) => setCitationPanel(cit)} 
+                        onCitationClick={openCitationViewer} 
                       />
                     )}
 
@@ -1941,23 +1774,11 @@ const Dashboard = () => {
                               : 'Dense')
                         : null;
                       return (
-                        <div style={{ marginTop: '10px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                        <div className="msg-meta-row">
+                          <div className="msg-meta-chips">
                             {rMeta && (
                               <div
-                                style={{
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: '6px',
-                                  padding: '2px 8px',
-                                  borderRadius: '9999px',
-                                  border: '1px solid var(--color-hairline)',
-                                  backgroundColor: 'var(--color-canvas-soft)',
-                                  color: 'var(--color-body-mid)',
-                                  fontSize: '10px',
-                                  fontFamily: 'var(--font-mono)',
-                                  letterSpacing: '0.2px',
-                                }}
+                                className="msg-chip"
                                 title={`Dense: ${rMeta.dense_count ?? 0} · BM25: ${rMeta.bm25_count ?? 0}${rMeta.reranked ? ' · Cross-Encoder Reranked' : ''}${rMeta.dense_skipped_reason ? ` · Fallback (${rMeta.dense_skipped_reason})` : ''}`}
                               >
                                 <span>{modeLabel}</span>
@@ -1966,19 +1787,7 @@ const Dashboard = () => {
                             )}
                             {cMeta?.hit && (
                               <div
-                                style={{
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: '5px',
-                                  padding: '2px 8px',
-                                  borderRadius: '9999px',
-                                  border: '1px solid rgba(16, 185, 129, 0.35)',
-                                  backgroundColor: 'rgba(16, 185, 129, 0.08)',
-                                  color: 'var(--color-accent-green)',
-                                  fontSize: '10px',
-                                  fontFamily: 'var(--font-mono)',
-                                  letterSpacing: '0.2px',
-                                }}
+                                className="msg-chip cache"
                                 title={`Semantic cache ${cMeta.match_type} hit · Similarity: ${Math.round((cMeta.similarity ?? 1) * 100)}% · Lookup: ${cMeta.latency_ms ?? 0}ms`}
                               >
                                 <span>
@@ -1991,26 +1800,13 @@ const Dashboard = () => {
                             {hasMultiStepPlan && (
                               <button
                                 type="button"
+                                className="msg-chip plan"
                                 onClick={() => setExpandedPlanIds(prev => {
                                   const next = new Set(prev);
                                   if (next.has(planKey)) next.delete(planKey);
                                   else next.add(planKey);
                                   return next;
                                 })}
-                                style={{
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: '5px',
-                                  padding: '2px 8px',
-                                  borderRadius: '9999px',
-                                  border: '1px solid rgba(255, 122, 23, 0.35)',
-                                  backgroundColor: 'rgba(255, 122, 23, 0.08)',
-                                  color: 'var(--color-accent-sunset)',
-                                  fontSize: '10px',
-                                  fontFamily: 'var(--font-mono)',
-                                  letterSpacing: '0.2px',
-                                  cursor: 'pointer',
-                                }}
                                 title={qPlan.reasoning || 'View multi-step query plan'}
                               >
                                 <span>Plan · {qPlan.steps.length} steps ({qPlan.strategy})</span>
@@ -2018,31 +1814,19 @@ const Dashboard = () => {
                             )}
                           </div>
                           {hasMultiStepPlan && isPlanExpanded && (
-                            <div
-                              style={{
-                                padding: '10px 12px',
-                                borderRadius: '8px',
-                                border: '1px solid var(--color-hairline)',
-                                backgroundColor: 'var(--color-canvas-soft)',
-                                fontSize: '11px',
-                                color: 'var(--color-body)',
-                                display: 'flex',
-                                flexDirection: 'column',
-                                gap: '6px',
-                              }}
-                            >
-                              <div style={{ color: 'var(--color-body-mid)', fontFamily: 'var(--font-mono)', fontSize: '10px' }}>
+                            <div className="msg-plan-drawer">
+                              <div style={{ color: 'var(--text-tertiary)', fontFamily: 'var(--font-mono)', fontSize: '10px' }}>
                                 {qPlan.reasoning} · planner: {qPlan.planner}
                               </div>
                               {qPlan.steps.map((step) => (
                                 <div key={step.id} style={{ display: 'flex', alignItems: 'baseline', gap: '8px' }}>
-                                  <span style={{ color: 'var(--color-accent-sunset)', fontFamily: 'var(--font-mono)', fontSize: '10px' }}>
+                                  <span style={{ color: 'var(--accent)', fontFamily: 'var(--font-mono)', fontSize: '10px' }}>
                                     #{step.id}
                                   </span>
                                   <span style={{ flex: 1 }}>
                                     <strong>{step.purpose}:</strong> {step.query}
                                   </span>
-                                  <span style={{ fontSize: '9px', fontFamily: 'var(--font-mono)', color: 'var(--color-body-mid)', textTransform: 'uppercase' }}>
+                                  <span style={{ fontSize: '10px', fontFamily: 'var(--font-mono)', color: 'var(--text-tertiary)', textTransform: 'uppercase' }}>
                                     {step.source}
                                   </span>
                                 </div>
@@ -2106,7 +1890,7 @@ const Dashboard = () => {
                     <FormattedMessage 
                       content={streamedResponse} 
                       citations={citations} 
-                      onCitationClick={(cit) => setCitationPanel(cit)} 
+                      onCitationClick={openCitationViewer} 
                     />
                     <span className="streaming-cursor">█</span>
                   </div>
@@ -2127,14 +1911,14 @@ const Dashboard = () => {
                         <div className="thinking-dot"></div>
                         <div className="thinking-dot"></div>
                       </div>
-                      <span style={{ fontSize: '12px', fontWeight: '700', letterSpacing: '0.5px' }}>
+                      <span className="thinking-label">
                         {activeQueryPlan && activeQueryPlan.steps?.length > 1
-                          ? `PLANNING ${activeQueryPlan.steps.length} SUB-QUERIES (${activeQueryPlan.strategy.toUpperCase()})...`
+                          ? `Planning ${activeQueryPlan.steps.length} sub-queries (${activeQueryPlan.strategy})...`
                           : webSearchEnabled 
                             ? (webSearchCount > 0 
-                                ? `WEB SEARCH COMPLETE (${webSearchCount} sources) • GENERATING RESPONSE...`
-                                : 'SEARCHING WEB & VECTOR INDEX...')
-                            : 'SEARCHING VECTOR INDEX & GENERATING RESPONSE...'}
+                                ? `Found ${webSearchCount} web sources — drafting response...`
+                                : 'Searching web and documents...')
+                            : 'Searching documents and drafting response...'}
                       </span>
                     </div>
                   </div>
@@ -2219,77 +2003,20 @@ const Dashboard = () => {
               </div>
             </>
           )}
-        </main>
+      </AppShell>
 
-        {/* ── Citation Sibling Panel (compresses chat feed on desktop) ──────── */}
-        <aside
-          className={`citation-panel ${citationPanel ? 'open-mobile' : 'collapsed'}`}
-          role="complementary"
-          aria-label="Citation source panel"
-        >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '12px 16px', borderBottom: '1px solid var(--color-hairline)', flexShrink: 0 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <FileText className="icon-small" style={{ color: 'var(--color-body-mid)' }} />
-              <span style={{ fontSize: '13px', fontWeight: 500, color: 'var(--color-ink)' }}>Source</span>
-            </div>
-            <button className="btn-ghost" onClick={() => setCitationPanel(null)} aria-label="Close source panel">
-              <X className="icon-small" />
-            </button>
-          </div>
-
-          {citationPanel && (
-            <div style={{ flex: 1, overflowY: 'auto', padding: '16px' }}>
-              <div style={{ marginBottom: '12px' }}>
-                <p style={{ margin: 0, fontSize: '13px', fontWeight: 500, color: 'var(--color-ink)', wordBreak: 'break-word' }}>
-                  {citationPanel.doc_filename || citationPanel.document_name || 'Source Document'}
-                </p>
-                {citationPanel.page_number && (
-                  <p style={{ margin: '4px 0 0', fontSize: '11px', color: 'var(--color-body-mid)', fontFamily: 'var(--font-mono)' }}>
-                    Page {citationPanel.page_number}
-                  </p>
-                )}
-              </div>
-              <div style={{
-                backgroundColor: 'var(--color-canvas-soft)',
-                border: '1px solid var(--color-hairline)',
-                borderRadius: 'var(--radius-sm)',
-                padding: '12px',
-                fontSize: '13px',
-                color: 'var(--color-body)',
-                lineHeight: 1.6,
-                whiteSpace: 'pre-wrap',
-                wordBreak: 'break-word',
-              }}>
-                {citationPanel.excerpt || citationPanel.content || 'No excerpt available for this citation.'}
-              </div>
-            </div>
-          )}
-        </aside>
-      </div>
-
-      {/* Mobile-only citation backdrop overlay with blur/dim */}
-      {citationPanel && (
+      {/* Mobile-only document viewer backdrop */}
+      {docViewerOpen && (
         <div
           className="citation-mobile-backdrop md:hidden"
           style={{
             position: 'fixed',
             inset: 0,
-            top: '60px',
-            backgroundColor: 'rgba(0, 0, 0, 0.4)',
-            backdropFilter: 'blur(2px)',
+            top: '48px',
+            backgroundColor: 'rgba(0, 0, 0, 0.45)',
             zIndex: 92,
           }}
-          onClick={() => setCitationPanel(null)}
-          aria-hidden="true"
-        />
-      )}
-
-      {/* Desktop click-outside overlay */}
-      {citationPanel && (
-        <div
-          className="citation-desktop-backdrop hidden md:block"
-          style={{ position: 'fixed', inset: 0, zIndex: 39 }}
-          onClick={() => setCitationPanel(null)}
+          onClick={() => setDocViewerOpen(false)}
           aria-hidden="true"
         />
       )}
@@ -2515,20 +2242,7 @@ const Dashboard = () => {
         </div>
       )}
 
-      <footer className="footer-bar">
-        <div className="footer-left">
-          <span className="footer-brand">Lexis</span>
-          <span className="footer-sep">/</span>
-          <span>Isolated Tenant Storage</span>
-        </div>
-        <div className="footer-right">
-          <span className="footer-status-pill">
-            <span className="status-live-indicator" />
-            Vector Engine Active
-          </span>
-        </div>
-      </footer>
-    </div>
+    </>
   );
 };
 

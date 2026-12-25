@@ -34,9 +34,10 @@ const AlertsDropdown = ({ notifications = [], onDismiss }) => {
       <button 
         className="alerts-trigger-btn"
         onClick={() => setOpen(!open)}
+        aria-label={unreadCount > 0 ? `Alerts (${unreadCount} unread)` : 'Alerts'}
+        title="Alerts"
       >
         <Bell className="icon" />
-        <span className="alerts-btn-label">ALERTS</span>
         {unreadCount > 0 && (
           <span className="alerts-badge">{unreadCount}</span>
         )}

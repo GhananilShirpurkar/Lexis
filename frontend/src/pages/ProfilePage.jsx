@@ -7,7 +7,7 @@ import {
   Copy, ChevronDown, ChevronRight, Upload, ExternalLink, Zap
 } from '../components/icons';
 import apiClient from '../api/client';
-import NavigationBar from '../components/NavigationBar';
+import AppShell from '../components/AppShell';
 
 const ProfilePage = () => {
   const { user, logout, refreshUser } = useAuth();
@@ -196,9 +196,8 @@ const ProfilePage = () => {
 
   if (loading) {
     return (
-      <div className="app-layout">
-        <NavigationBar />
-        <main className="main-content page-container">
+      <AppShell title="Profile">
+        <div className="page-container">
           <div className="page-header-title">
             <h2 className="page-title">User Profile</h2>
             <p className="page-subtitle">Loading workspace identity and usage telemetry...</p>
@@ -209,16 +208,15 @@ const ProfilePage = () => {
             <div className="bento-card bento-telemetry skeleton" style={{ minHeight: 220 }} />
             <div className="bento-card bento-activity skeleton" style={{ minHeight: 220 }} />
           </div>
-        </main>
-      </div>
+        </div>
+      </AppShell>
     );
   }
 
   if (!profile) {
     return (
-      <div className="app-layout">
-        <NavigationBar />
-        <main className="main-content page-container">
+      <AppShell title="Profile">
+        <div className="page-container">
           <div className="glass-panel error-card-box">
             <AlertTriangle className="icon-lg text-danger" />
             <h3>Failed to Load Profile</h3>
@@ -228,8 +226,8 @@ const ProfilePage = () => {
               <span>Retry Connection</span>
             </button>
           </div>
-        </main>
-      </div>
+        </div>
+      </AppShell>
     );
   }
 
@@ -246,10 +244,8 @@ const ProfilePage = () => {
   const queryPct = Math.min(Math.round((queriesUsed / queryLimit) * 100), 100);
 
   return (
-    <div className="app-layout">
-      <NavigationBar />
-
-      <main className="main-content page-container">
+    <AppShell title="Profile">
+      <div className="page-container">
         {/* Page Header */}
         <div className="page-header-title">
           <h1 className="page-title">User Profile & Identity</h1>
@@ -627,7 +623,7 @@ const ProfilePage = () => {
             <span>{saveStatus.message}</span>
           </div>
         )}
-      </main>
+      </div>
 
       {/* Delete Account High-Severity Confirmation Modal */}
       {showDeleteModal && (
@@ -745,7 +741,7 @@ const ProfilePage = () => {
           </div>
         </div>
       )}
-    </div>
+    </AppShell>
   );
 };
 

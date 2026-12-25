@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
-import NavigationBar from '../components/NavigationBar';
+import AppShell from '../components/AppShell';
+import FilePreviewModal from '../components/FilePreviewModal';
 import apiClient from '../api/client';
 import { useToast } from '../context/ToastContext';
 import { optimisticUpdate, shakeElement } from '../utils/optimistic';
@@ -298,10 +299,8 @@ const LibraryPage = () => {
   };
 
   return (
-    <div className="app-layout">
-      <NavigationBar />
-
-      <main className="main-content library-page-container">
+    <AppShell title="Library">
+      <div className="library-page-container">
         {/* Header Title Section */}
         <div className="library-header">
           <div className="library-header-left">
@@ -613,88 +612,17 @@ const LibraryPage = () => {
             ))}
           </div>
         )}
-      </main>
+      </div>
 
-      {/* Preview Modal / Drawer */}
+      {/* Full-Format Document Viewer Modal */}
       {previewDoc && (
-        <div className="modal-backdrop" onClick={() => setPreviewDoc(null)}>
-          <div className="modal-content glass-panel preview-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <div className="modal-title-group">
-                {getFileIcon(previewDoc.filename)}
-                <div>
-                  <h3 className="modal-title">{previewDoc.filename}</h3>
-                  <span className="modal-subtitle">Document Metadata & Analysis</span>
-                </div>
-              </div>
-              <button className="btn-icon text-btn" onClick={() => setPreviewDoc(null)}>
-                <X className="icon" />
-              </button>
-            </div>
-
-            <div className="modal-body">
-              <div className="preview-meta-grid">
-                <div className="preview-meta-item">
-                  <span className="meta-label">File Size</span>
-                  <span className="meta-val">{formatBytes(previewDoc.size_bytes)}</span>
-                </div>
-                <div className="preview-meta-item">
-                  <span className="meta-label">Upload Time</span>
-                  <span className="meta-val">{formatDate(previewDoc.uploaded_at)}</span>
-                </div>
-                <div className="preview-meta-item">
-                  <span className="meta-label">RAG Status</span>
-                  <span className="meta-val highlight-green">Vector Indexed</span>
-                </div>
-                <div className="preview-meta-item">
-                  <span className="meta-label">Retention Expiry</span>
-                  <span className="meta-val">{formatDate(previewDoc.expiry_at)}</span>
-                </div>
-              </div>
-
-              <div className="preview-summary-box">
-                <h4 className="summary-box-title">Document Summary</h4>
-                <p className="summary-box-text">
-                  {previewDoc.summary || 'No summary available.'}
-                </p>
-              </div>
-            </div>
-
-            <div className="modal-footer flex-between">
-              <button
-                className="btn primary-btn btn-glow"
-                onClick={(e) => {
-                  setPreviewDoc(null);
-                  handleQueryWithLexis(previewDoc, e);
-                }}
-              >
-                <MessageSquare className="icon" />
-                <span>Query with Lexis</span>
-              </button>
-
-              <div className="modal-footer-actions">
-                <button
-                  className="btn outline-btn"
-                  onClick={(e) => handleDownload(previewDoc, e)}
-                >
-                  <Download className="icon" />
-                  <span>Download</span>
-                </button>
-                <button
-                  className="btn danger-outline-btn"
-                  onClick={(e) => {
-                    const docToDelete = previewDoc;
-                    setPreviewDoc(null);
-                    openDeleteModal(docToDelete, e);
-                  }}
-                >
-                  <Trash2 className="icon" />
-                  <span>Delete</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
+        <FilePreviewModal
+          doc={previewDoc}
+          onClose={() => setPreviewDoc(null)}
+          onDownload={handleDownload}
+          onDelete={openDeleteModal}
+          onQuery={handleQueryWithLexis}
+        />
       )}
 
       {/* Rename Modal */}
@@ -785,7 +713,7 @@ const LibraryPage = () => {
           </div>
         </div>
       )}
-    </div>
+    </AppShell>
   );
 };
 

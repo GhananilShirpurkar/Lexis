@@ -4,7 +4,7 @@ import {
   Check, AlertTriangle, Cpu, RefreshCw, Sparkles, HelpCircle, Copy, Eye, EyeOff
 } from '../components/icons';
 import apiClient from '../api/client';
-import NavigationBar from '../components/NavigationBar';
+import AppShell from '../components/AppShell';
 import { useTheme } from '../context/ThemeContext';
 import MessageContent from '../components/MessageContent';
 
@@ -189,9 +189,8 @@ const SettingsPage = () => {
 
   if (loading) {
     return (
-      <div className="app-layout">
-        <NavigationBar />
-        <main className="main-content settings-page-container">
+      <AppShell title="Settings">
+        <div className="settings-page-container">
           <div className="settings-header">
             <div className="settings-header-left">
               <h2 className="settings-title">Settings & Preferences</h2>
@@ -208,8 +207,8 @@ const SettingsPage = () => {
               <div className="skeleton-line" style={{ height: 320, borderRadius: 12 }} />
             </div>
           </div>
-        </main>
-      </div>
+        </div>
+      </AppShell>
     );
   }
 
@@ -244,10 +243,8 @@ const SettingsPage = () => {
   const currentTone = getToneLabel(settings.temperature);
 
   return (
-    <div className="app-layout">
-      <NavigationBar />
-
-      <main className="main-content settings-page-container">
+    <AppShell title="Settings">
+      <div className="settings-page-container">
         {/* Header Section */}
         <div className="settings-header">
           <div className="settings-header-left">
@@ -825,8 +822,8 @@ const SettingsPage = () => {
             <span>{saveStatus.message}</span>
           </div>
         )}
-      </main>
-    </div>
+      </div>
+    </AppShell>
   );
 };
 

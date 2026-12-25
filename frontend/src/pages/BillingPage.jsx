@@ -4,7 +4,7 @@ import {
   ArrowRight, Download, AlertTriangle, RefreshCw, FileText
 } from '../components/icons';
 import apiClient from '../api/client';
-import NavigationBar from '../components/NavigationBar';
+import AppShell from '../components/AppShell';
 
 const BillingPage = () => {
   const [usage, setUsage] = useState(null);
@@ -75,9 +75,8 @@ const BillingPage = () => {
 
   if (loading) {
     return (
-      <div className="app-layout">
-        <NavigationBar />
-        <main className="main-content page-container">
+      <AppShell title="Billing">
+        <div className="page-container">
           <div className="page-header-title">
             <h2 className="page-title">Usage & Subscription</h2>
             <p className="page-subtitle">Track resource quotas, select plans, and manage invoicing.</p>
@@ -87,16 +86,15 @@ const BillingPage = () => {
             <div className="glass-panel usage-card skeleton" style={{ height: 140 }} />
             <div className="glass-panel usage-card skeleton" style={{ height: 140 }} />
           </div>
-        </main>
-      </div>
+        </div>
+      </AppShell>
     );
   }
 
   if (error) {
     return (
-      <div className="app-layout">
-        <NavigationBar />
-        <main className="main-content page-container">
+      <AppShell title="Billing">
+        <div className="page-container">
           <div className="glass-panel error-card-box">
             <AlertTriangle className="icon-lg text-danger" />
             <h3>Billing Data Unavailable</h3>
@@ -106,16 +104,14 @@ const BillingPage = () => {
               <span>Retry Loading</span>
             </button>
           </div>
-        </main>
-      </div>
+        </div>
+      </AppShell>
     );
   }
 
   return (
-    <div className="app-layout">
-      <NavigationBar />
-
-      <main className="main-content page-container">
+    <AppShell title="Billing">
+      <div className="page-container">
         {/* Page Header */}
         <div className="page-header-title">
           <h1 className="page-title">Usage & Subscription</h1>
@@ -237,8 +233,8 @@ const BillingPage = () => {
             </div>
           </div>
         )}
-      </main>
-    </div>
+      </div>
+    </AppShell>
   );
 };
 

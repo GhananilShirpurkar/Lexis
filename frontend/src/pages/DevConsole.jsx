@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import apiClient from '../api/client';
-import NavigationBar from '../components/NavigationBar';
+import AppShell from '../components/AppShell';
 import { Key, Zap, User, Radio } from '../components/icons';
 
 function DevConsole() {
@@ -74,20 +74,8 @@ function DevConsole() {
   };
 
   return (
-    <div className="app-shell">
-      <NavigationBar />
-
-      {/* Subnav Strip */}
-      <div className="subnav-strip">
-        <div className="subnav-links">
-          <span>LEXIS DEVELOPER DIAGNOSTICS & STRESS TEST CONSOLE</span>
-        </div>
-        <div>
-          <Link to="/" className="subnav-link">← RETURN TO WORKSPACE</Link>
-        </div>
-      </div>
-
-      <div style={{ padding: 'var(--space-md)', flex: 1, display: 'flex', flexDirection: 'column', gap: 'var(--space-md)', maxWidth: '1400px', margin: '0 auto', width: '100%' }}>
+    <AppShell title="Dev Console">
+      <div className="page-container">
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 'var(--space-md)' }}>
           
           {/* Left Column: Actions */}
@@ -174,14 +162,7 @@ function DevConsole() {
 
         </div>
       </div>
-
-      <footer className="footer-bar">
-        <div>© 2026 LEXIS CORP • DEV DIAGNOSTIC CONSOLE</div>
-        <div>
-          <span className="esrb-badge">INTERNAL TOOLS</span>
-        </div>
-      </footer>
-    </div>
+    </AppShell>
   );
 }
 
