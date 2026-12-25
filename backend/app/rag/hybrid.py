@@ -16,6 +16,7 @@ import threading
 from typing import Any
 
 from app.config import settings
+from app.rag import elasticsearch_store as es_store
 from google import genai
 from google.genai import types
 from llama_index.core.embeddings import BaseEmbedding, MockEmbedding
@@ -493,6 +494,8 @@ def hybrid_retrieve(
     rrf_k: int | None = None,
     candidate_k: int | None = None,
     rerank_enabled: bool | None = None,
+    user_id: str | None = None,
+    doc_id: str | None = None,
 ) -> tuple[list[NodeWithScore], dict[str, Any]]:
     """
     Runs hybrid retrieval (dense + BM25 -> RRF -> FlashRank cross-encoder re-ranking)
@@ -537,10 +540,29 @@ def hybrid_retrieve(
                 f"Skipping dense retrieval for {persist_dir} ({mismatch_reason}); using BM25 fallback."
             )
 
-    # 2. Sparse BM25 retrieval (also acts as automatic fallback when dense fails/mismatches)
+    # 2. Sparse retrieval: optional Elasticsearch BM25 adapter, falling back to in-memory BM25Okapi
+    sparse_backend = "none"
     if requested_mode in ("hybrid", "bm25") or (requested_mode == "dense" and dense_skipped_reason):
         docstore_nodes = list(index.docstore.docs.values()) if getattr(index, "docstore", None) else []
-        sparse_nodes = bm25_retrieve(docstore_nodes, query, top_k=cand_k)
+        es_hits = None
+        if user_id and doc_id and es_store.is_configured():
+            nodes_by_id = {
+                str(getattr(n, "node_id", None) or getattr(n, "id_", "")): n
+                for n in docstore_nodes
+            }
+            es_hits = es_store.search_nodes(
+                user_id=user_id,
+                doc_id=doc_id,
+                query=query,
+                nodes_by_id=nodes_by_id,
+                top_k=cand_k,
+            )
+        if es_hits is not None:
+            sparse_nodes = es_hits
+            sparse_backend = "elasticsearch"
+        else:
+            sparse_nodes = bm25_retrieve(docstore_nodes, query, top_k=cand_k)
+            sparse_backend = "bm25_okapi"
 
     # 3. Fuse candidates via Reciprocal Rank Fusion
     if requested_mode == "dense" and dense_nodes:
@@ -578,6 +600,7 @@ def hybrid_retrieve(
     meta = {
         "requested_mode": requested_mode,
         "mode": effective_mode,
+        "sparse_backend": sparse_backend,
         "dense_count": len(dense_nodes),
         "bm25_count": len(sparse_nodes),
         "fused_count": len(fused_nodes),

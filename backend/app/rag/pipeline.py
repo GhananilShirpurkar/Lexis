@@ -10,6 +10,7 @@ from llama_index.core.llms.mock import MockLLM
 from llama_index.core.embeddings import MockEmbedding
 from llama_index.core.node_parser import SentenceSplitter
 from app.config import settings
+from app.rag import elasticsearch_store as es_store
 from app.rag.hybrid import (
     get_embed_model,
     get_embed_metadata,
@@ -339,6 +340,10 @@ def index_document(
         index.storage_context.persist(persist_dir=persist_dir)
         write_retrieval_meta(persist_dir, embed_meta)
 
+        # Optional sparse indexing into Elasticsearch (no-op unless configured)
+        if es_store.is_configured():
+            es_store.index_nodes(user_id, doc_id, list(index.docstore.docs.values()))
+
         # Backup index files to Tigris/S3
         try:
             client = get_r2_client()
@@ -435,6 +440,8 @@ def retrieve_context(user_id: str, doc_id: str, query: str, top_k: int = 5) -> l
         rrf_k=cfg.get("rrf_k"),
         candidate_k=cfg.get("candidate_k"),
         rerank_enabled=cfg.get("rerank_enabled"),
+        user_id=str(user_id),
+        doc_id=str(doc_id),
     )
     _last_retrieval_meta.set(meta)
 

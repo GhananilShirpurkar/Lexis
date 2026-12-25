@@ -396,6 +396,174 @@ async def rename_document(
 
 
 @router.get(
+    "/{doc_id}/content",
+    status_code=status.HTTP_200_OK,
+    summary="Get extracted document content and summary",
+    description="Returns page-grouped extracted text from the indexed docstore (or raw text fallback) along with summary metadata."
+)
+async def get_document_content(
+    request: Request,
+    doc_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db)
+):
+    import json
+
+    user_id = request.state.user_id
+    query = select(Document).where(Document.id == doc_id, Document.user_id == user_id)
+    result = await db.execute(query)
+    document = result.scalars().first()
+
+    if not document:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "error": {
+                    "code": "DOCUMENT_NOT_FOUND",
+                    "message": "The requested document does not exist or does not belong to you."
+                }
+            }
+        )
+
+    docstore_path = os.path.join(settings.STORAGE_INDICES_DIR, str(user_id), str(doc_id), "docstore.json")
+    raw_docstore: dict | None = None
+
+    if os.path.exists(docstore_path):
+        try:
+            with open(docstore_path, "r", encoding="utf-8") as f:
+                raw_docstore = json.load(f)
+        except Exception:
+            raw_docstore = None
+    else:
+        # Attempt restore of docstore.json from S3/Tigris backup
+        try:
+            docstore_bytes = get_file_content(f"indices/{user_id}/{doc_id}/docstore.json")
+            if docstore_bytes:
+                raw_docstore = json.loads(docstore_bytes.decode("utf-8"))
+        except Exception:
+            raw_docstore = None
+
+    pages_map: dict[int, list[tuple[int, str]]] = {}
+
+    if isinstance(raw_docstore, dict):
+        entries = raw_docstore.get("docstore/data") or {}
+        for idx, entry in enumerate(entries.values()):
+            inner = entry.get("__data__") if isinstance(entry, dict) else None
+            if not isinstance(inner, dict):
+                continue
+            text = (inner.get("text") or "").strip()
+            if not text:
+                continue
+            meta = inner.get("metadata") or {}
+            raw_page = meta.get("page_label")
+            try:
+                page_num = int(raw_page) if raw_page is not None else 1
+            except (TypeError, ValueError):
+                page_num = 1
+            start_idx = inner.get("start_char_idx")
+            order_key = start_idx if isinstance(start_idx, int) else idx
+            pages_map.setdefault(page_num, []).append((order_key, text))
+
+    # Fallback for plain text files if docstore is unavailable
+    if not pages_map:
+        file_bytes = get_file_content(document.r2_key)
+        if file_bytes and document.filename.lower().endswith((".txt", ".md", ".csv", ".log", ".html", ".htm")):
+            try:
+                decoded = file_bytes.decode("utf-8", errors="replace").strip()
+                if decoded:
+                    pages_map[1] = [(0, decoded)]
+            except Exception:
+                pass
+
+    pages = []
+    for page_num in sorted(pages_map.keys()):
+        sorted_chunks = [text for _, text in sorted(pages_map[page_num], key=lambda item: item[0])]
+        # Merge overlapping chunk boundaries lightly by joining with paragraph spacing
+        pages.append({
+            "page_number": page_num,
+            "chunks": sorted_chunks,
+            "text": "\n\n".join(sorted_chunks),
+        })
+
+    full_text = "\n\n".join(p["text"] for p in pages)
+
+    return {
+        "id": document.id,
+        "filename": document.filename,
+        "summary": document.summary,
+        "size_bytes": document.size_bytes,
+        "status": document.status,
+        "uploaded_at": document.uploaded_at,
+        "pages": pages,
+        "total_pages": len(pages),
+        "full_text": full_text,
+    }
+
+
+MIME_TYPES_BY_EXT = {
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".doc": "application/msword",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".xls": "application/vnd.ms-excel",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".ppt": "application/vnd.ms-powerpoint",
+    ".md": "text/markdown; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+}
+
+
+@router.get(
+    "/{doc_id}/file",
+    summary="Serve original document file inline",
+    description="Returns the raw document bytes with its accurate MIME type for in-browser rendering."
+)
+async def get_document_file(
+    request: Request,
+    doc_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db)
+):
+    user_id = request.state.user_id
+
+    query = select(Document).where(Document.id == doc_id, Document.user_id == user_id)
+    result = await db.execute(query)
+    document = result.scalars().first()
+
+    if not document:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "error": {
+                    "code": "DOCUMENT_NOT_FOUND",
+                    "message": "The requested document does not exist or does not belong to you."
+                }
+            }
+        )
+
+    file_bytes = get_file_content(document.r2_key)
+    if file_bytes is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "error": {
+                    "code": "FILE_NOT_FOUND",
+                    "message": "Original document file is not available in storage."
+                }
+            }
+        )
+
+    _, ext = os.path.splitext((document.filename or "").lower())
+    media_type = MIME_TYPES_BY_EXT.get(ext, "application/octet-stream")
+    safe_name = _sanitize_filename(document.filename)
+    headers = {
+        "Content-Disposition": f'inline; filename="{safe_name}"',
+        "X-Content-Type-Options": "nosniff",
+    }
+    return Response(content=file_bytes, media_type=media_type, headers=headers)
+
+
+@router.get(
     "/{doc_id}/download",
     summary="Download document file",
     description="Retrieves and serves the original document file as an attachment."

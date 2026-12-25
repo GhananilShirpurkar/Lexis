@@ -52,6 +52,12 @@ class Settings(BaseSettings):
     GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
     GEMINI_EMBEDDING_DIM: int = 768
 
+    # Optional Elasticsearch Sparse BM25 Backend (falls back to in-memory BM25Okapi)
+    ELASTICSEARCH_ENABLED: bool = False
+    ELASTICSEARCH_URL: str = ""
+    ELASTICSEARCH_API_KEY: str = ""
+    ELASTICSEARCH_INDEX: str = "lexis-chunks"
+
     # Semantic Caching (v1.3)
     SEMANTIC_CACHE_ENABLED: bool = True
     SEMANTIC_CACHE_THRESHOLD: float = 0.92
