@@ -1,9 +1,11 @@
 import React, { createContext, useState, useEffect, useContext } from 'react';
 import apiClient from '../api/client';
+import { useAuth } from './AuthContext';
 
 const ThemeContext = createContext(null);
 
 export const ThemeProvider = ({ children }) => {
+  const { user } = useAuth();
   const [theme, setThemeState] = useState(() => {
     return localStorage.getItem('lexis-theme') || 'system';
   });
@@ -21,9 +23,8 @@ export const ThemeProvider = ({ children }) => {
     localStorage.setItem('lexis-theme', newTheme);
     applyTheme(newTheme);
 
-    // Persist to backend if requested and user has a token
-    const token = localStorage.getItem('lexis_access_token');
-    if (syncToBackend && token) {
+    // Persist to backend only when authenticated
+    if (syncToBackend && user) {
       try {
         // First fetch current settings to prevent overwriting other fields
         const getRes = await apiClient.get('/users/me/settings');
@@ -33,7 +34,9 @@ export const ThemeProvider = ({ children }) => {
           theme: newTheme
         });
       } catch (err) {
-        console.error('Failed to sync theme preference to backend:', err);
+        if (err.response?.status !== 401) {
+          console.error('Failed to sync theme preference to backend:', err);
+        }
       }
     }
   };
@@ -52,29 +55,37 @@ export const ThemeProvider = ({ children }) => {
     return () => mediaQuery.removeEventListener('change', handleChange);
   }, [theme]);
 
-  // Sync theme from backend on load/authentication
+  // Sync theme from backend only after authentication is verified
+  const userId = user?.id;
   useEffect(() => {
-    const token = localStorage.getItem('lexis_access_token');
-    if (!token) return;
+    if (!userId) return;
 
+    let cancelled = false;
     const fetchBackendTheme = async () => {
       try {
         const res = await apiClient.get('/users/me/settings');
-        if (res.data && res.data.theme) {
-          const backendTheme = res.data.theme;
-          if (backendTheme !== theme) {
-            setThemeState(backendTheme);
+        if (cancelled) return;
+        const backendTheme = res.data?.theme;
+        if (backendTheme) {
+          setThemeState((prev) => {
+            if (prev === backendTheme) return prev;
             localStorage.setItem('lexis-theme', backendTheme);
             applyTheme(backendTheme);
-          }
+            return backendTheme;
+          });
         }
       } catch (err) {
-        console.error('Failed to fetch backend theme settings:', err);
+        if (!cancelled && err.response?.status !== 401) {
+          console.error('Failed to fetch backend theme settings:', err);
+        }
       }
     };
 
     fetchBackendTheme();
-  }, []);
+    return () => {
+      cancelled = true;
+    };
+  }, [userId]);
 
   return (
     <ThemeContext.Provider value={{ theme, setTheme }}>
