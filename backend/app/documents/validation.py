@@ -108,6 +108,9 @@ async def validate_file_signature(file: UploadFile, filename: str, content_type:
     if expected_sig is None:
         return
 
+    # Reset file pointer to start (in case the file was already read)
+    await file.seek(0)
+
     # Read first 8 bytes for signature check
     header = await file.read(8)
     await file.seek(0)  # Reset file pointer for subsequent reads
