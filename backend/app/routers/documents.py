@@ -19,6 +19,7 @@ from app.core.caching import invalidate_public_library
 from app.documents.summarizer import generate_document_summary
 from app.rag.semantic_cache import semantic_cache
 from app.cache import cache
+from app.auth.rate_limiter import check_upload_rate_limit
 
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
@@ -42,7 +43,8 @@ async def upload_document(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     chat_id: str | None = Form(None),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    _: None = Depends(check_upload_rate_limit),
 ):
     """
     POST /documents/upload: Accepts a file and an optional chat_id via multipart/form-data.

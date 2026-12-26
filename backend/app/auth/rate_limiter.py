@@ -115,3 +115,26 @@ async def check_login_rate_limit(request: Request, user_in: UserCreate) -> None:
                 }
             }
         )
+
+
+async def check_upload_rate_limit(request: Request) -> None:
+    """FastAPI dependency to enforce per-IP sliding-window rate limits on document uploads."""
+    ip = get_client_ip(request)
+    ip_key = f"upload:ip:{ip}"
+    allowed, retry_after = limiter_storage.check_and_add(
+        ip_key,
+        settings.RATE_LIMIT_UPLOAD_IP_LIMIT,
+        settings.RATE_LIMIT_UPLOAD_IP_WINDOW,
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            headers={"Retry-After": str(retry_after)},
+            detail={
+                "error": {
+                    "code": "RATE_LIMITED",
+                    "message": f"Too many document uploads from this IP. Please try again in {retry_after} seconds.",
+                    "retry_after": retry_after
+                }
+            }
+        )

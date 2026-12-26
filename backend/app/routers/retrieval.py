@@ -18,7 +18,7 @@ from app.db.session import get_db, AsyncSessionLocal
 from app.models.document import Document
 from app.models.chat import Chat
 from app.rag.hybrid import hybrid_retrieve
-from app.rag.pipeline import retrieve_context, _last_retrieval_meta, _active_retrieval_config
+from app.rag.pipeline import retrieve_context, _last_retrieval_meta, _active_retrieval_config, _safe_persist_dir
 from app.rag.retrieval_telemetry import get_stats, reset_stats
 from app.rag.semantic_cache import adjust_threshold
 from app.config import settings
@@ -125,7 +125,7 @@ async def _run_explain_retrieval(
     from llama_index.core import StorageContext, load_index_from_storage
     from app.rag.hybrid import get_embed_model
 
-    persist_dir = os.path.join(settings.STORAGE_INDICES_DIR, user_id, doc_id)
+    persist_dir = _safe_persist_dir(user_id, doc_id)
     if not os.path.exists(persist_dir):
         raise FileNotFoundError(f"Index directory {persist_dir} does not exist")
 

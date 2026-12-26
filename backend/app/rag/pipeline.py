@@ -32,6 +32,53 @@ from groq import Groq
 
 logger = logging.getLogger(__name__)
 
+
+def _safe_persist_dir(user_id: str | int, doc_id: str | int) -> str:
+    """Construct a persist directory path that is guaranteed to be under
+    STORAGE_INDICES_DIR, preventing path traversal attacks.
+
+    user_id and doc_id are expected to be UUIDs (hex strings), but this
+    function validates the resolved path as defense-in-depth.
+    """
+    base_dir = os.path.realpath(settings.STORAGE_INDICES_DIR)
+    target_dir = os.path.realpath(os.path.join(base_dir, str(user_id), str(doc_id)))
+
+    # Ensure the resolved path is still under the base directory
+    if not target_dir.startswith(base_dir + os.sep) and target_dir != base_dir:
+        raise ValueError(f"Path traversal detected: {target_dir} is outside {base_dir}")
+
+    return target_dir
+
+
+def _safe_error_message(exc: Exception, default: str = "An internal error occurred.") -> str:
+    """Return a sanitized error message safe for client consumption.
+
+    Raw exception strings can leak stack traces, file paths, dependency
+    versions, or other sensitive information. This helper returns a generic
+    message unless the exception is a known safe type.
+    """
+    # Known safe error codes that are intentionally leaked to clients
+    safe_codes = {
+        "NO_CONTENT_RETRIEVED",
+        "EMPTY_DOCUMENT",
+        "CHAT_NOT_FOUND",
+        "DOCUMENT_NOT_FOUND",
+        "INVALID_PROVIDER",
+        "CIRCUIT_OPEN",
+        "PROVIDER_UNAVAILABLE",
+        "WORKSPACE_NOT_FOUND",
+        "PROJECT_NOT_FOUND",
+        "UNIFIED_CHAT_NOT_FOUND",
+        "INVALID_FILE_TYPE",
+        "INVALID_FILE_SIGNATURE",
+        "FILE_TOO_LARGE",
+        "EMPTY_FILE",
+    }
+    exc_str = _safe_error_message(exc)
+    if exc_str in safe_codes:
+        return exc_str
+    return default
+
 # Async-task-local retrieval telemetry populated by retrieve_context()
 _last_retrieval_meta: ContextVar[dict | None] = ContextVar("_last_retrieval_meta", default=None)
 _active_retrieval_config: ContextVar[dict | None] = ContextVar("_active_retrieval_config", default=None)
@@ -550,7 +597,7 @@ def index_document(
         )
 
         # Serialize index locally under storage/indices/{user_id}/{doc_id}
-        persist_dir = os.path.join(settings.STORAGE_INDICES_DIR, str(user_id), str(doc_id))
+        persist_dir = _safe_persist_dir(user_id, doc_id)
         if os.path.exists(persist_dir):
             shutil.rmtree(persist_dir)
         os.makedirs(persist_dir, exist_ok=True)
@@ -620,7 +667,7 @@ def index_document(
             pass
 
         # Cleanup local persistent directory if it exists
-        persist_dir = os.path.join(settings.STORAGE_INDICES_DIR, str(user_id), str(doc_id))
+        persist_dir = _safe_persist_dir(user_id, doc_id)
         if os.path.exists(persist_dir):
             try:
                 shutil.rmtree(persist_dir)
@@ -642,7 +689,7 @@ def retrieve_context(user_id: str, doc_id: str, query: str, top_k: int = 5) -> l
     """
     from llama_index.core import StorageContext, load_index_from_storage
 
-    persist_dir = os.path.join(settings.STORAGE_INDICES_DIR, str(user_id), str(doc_id))
+    persist_dir = _safe_persist_dir(user_id, doc_id)
     if not os.path.exists(persist_dir):
         # Try to restore index from S3/Tigris
         try:
@@ -1102,7 +1149,7 @@ async def query(
                     no_content=False,
                 )
         except ValueError as val_err:
-            if str(val_err) == "NO_CONTENT_RETRIEVED":
+            if _safe_error_message(val_err) == "NO_CONTENT_RETRIEVED":
                 nodes = None  # No doc results — acceptable
                 await record_query(
                     user_id=str(chat.user_id),
@@ -1152,7 +1199,7 @@ async def query(
                                 return
                         except Exception as exc:
                             if not web_search_enabled:
-                                yield f"data: {json.dumps({'type': 'error', 'code': 'RETRIEVAL_ERROR', 'message': str(exc)})}\n\n"
+                                yield f"data: {json.dumps({'type': 'error', 'code': 'RETRIEVAL_ERROR', 'message': _safe_error_message(exc)})}\n\n"
                                 return
                     else:
                         if not web_search_enabled:
@@ -1164,12 +1211,12 @@ async def query(
                         return
             else:
                 if not web_search_enabled:
-                    yield f"data: {json.dumps({'type': 'error', 'code': 'RETRIEVAL_ERROR', 'message': str(val_err)})}\n\n"
+                    yield f"data: {json.dumps({'type': 'error', 'code': 'RETRIEVAL_ERROR', 'message': _safe_error_message(val_err)})}\n\n"
                     return
                 nodes = None
         except Exception as exc:
             if not web_search_enabled:
-                yield f"data: {json.dumps({'type': 'error', 'code': 'RETRIEVAL_ERROR', 'message': str(exc)})}\n\n"
+                yield f"data: {json.dumps({'type': 'error', 'code': 'RETRIEVAL_ERROR', 'message': _safe_error_message(exc)})}\n\n"
                 return
             else:
                 logger.warning(f"Document retrieval failed but web search enabled, continuing: {exc}")
@@ -1241,7 +1288,7 @@ async def query(
         yield f"data: {json.dumps({'type': 'error', 'code': 'PROVIDER_UNAVAILABLE', 'message': str(err)})}\n\n"
         return
     except Exception as exc:
-        yield f"data: {json.dumps({'type': 'error', 'code': 'LLM_ERROR', 'message': str(exc)})}\n\n"
+        yield f"data: {json.dumps({'type': 'error', 'code': 'LLM_ERROR', 'message': _safe_error_message(exc)})}\n\n"
         return
 
     # 6. Extract document citations (only for doc-sourced nodes)
@@ -1529,13 +1576,13 @@ async def query_unified(
                         node.node.metadata["file_name"] = doc.filename
                         tagged_nodes.append((sq, node))
                 except ValueError as val_err:
-                    if str(val_err) == "NO_CONTENT_RETRIEVED":
+                    if _safe_error_message(val_err) == "NO_CONTENT_RETRIEVED":
                         continue
                     else:
-                        yield f"data: {json.dumps({'type': 'error', 'code': 'RETRIEVAL_ERROR', 'message': str(val_err)})}\n\n"
+                        yield f"data: {json.dumps({'type': 'error', 'code': 'RETRIEVAL_ERROR', 'message': _safe_error_message(val_err)})}\n\n"
                         return
                 except Exception as exc:
-                    yield f"data: {json.dumps({'type': 'error', 'code': 'RETRIEVAL_ERROR', 'message': str(exc)})}\n\n"
+                    yield f"data: {json.dumps({'type': 'error', 'code': 'RETRIEVAL_ERROR', 'message': _safe_error_message(exc)})}\n\n"
                     return
     finally:
         _active_retrieval_config.reset(cfg_token)
@@ -1606,7 +1653,7 @@ async def query_unified(
         yield f"data: {json.dumps({'type': 'error', 'code': 'PROVIDER_UNAVAILABLE', 'message': str(err)})}\n\n"
         return
     except Exception as exc:
-        yield f"data: {json.dumps({'type': 'error', 'code': 'LLM_ERROR', 'message': str(exc)})}\n\n"
+        yield f"data: {json.dumps({'type': 'error', 'code': 'LLM_ERROR', 'message': _safe_error_message(exc)})}\n\n"
         return
 
     # 6. Extract full verbatim citations per page/node
@@ -1999,7 +2046,7 @@ async def query_workspace(
         yield f"data: {json.dumps({'type': 'error', 'code': 'PROVIDER_UNAVAILABLE', 'message': str(err)})}\n\n"
         return
     except Exception as exc:
-        yield f"data: {json.dumps({'type': 'error', 'code': 'LLM_ERROR', 'message': str(exc)})}\n\n"
+        yield f"data: {json.dumps({'type': 'error', 'code': 'LLM_ERROR', 'message': _safe_error_message(exc)})}\n\n"
         return
 
     # 8. Extract citations with source attribution

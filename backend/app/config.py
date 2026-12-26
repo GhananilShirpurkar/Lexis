@@ -36,6 +36,10 @@ class Settings(BaseSettings):
     RATE_LIMIT_LOGIN_EMAIL_LIMIT: int = 5
     RATE_LIMIT_LOGIN_EMAIL_WINDOW: int = 900
 
+    # Document upload rate limiting (per IP, sliding window)
+    RATE_LIMIT_UPLOAD_IP_LIMIT: int = 10
+    RATE_LIMIT_UPLOAD_IP_WINDOW: int = 3600
+
     # Local index storage path configuration
     STORAGE_INDICES_DIR: str = "storage/indices"
 
