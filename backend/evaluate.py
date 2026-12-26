@@ -459,7 +459,7 @@ def main():
 
     parser = argparse.ArgumentParser(description="Lexis RAG Evaluation Harness")
     parser.add_argument(
-        "--provider", default="gemini", choices=["gemini", "groq"],
+        "--provider", default="gemini", choices=["gemini"],
         help="LLM provider to use for evaluation"
     )
     parser.add_argument(

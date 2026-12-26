@@ -26,7 +26,7 @@
 
 **Lexis** is a production-grade **AI Document Intelligence and Retrieval-Augmented Generation (RAG) platform** engineered for technical researchers, enterprise teams, and knowledge-intensive organizations. 
 
-Unlike brittle prototype wrappers, Lexis treats document Q&A as a distributed systems challenge: it combines **LlamaIndex vector embeddings**, **dual-model LLM streaming (Google Gemini + Groq Llama 3)**, **distributed circuit breakers**, **verifiable page-exact citations**, and **isolated multi-tenant workspaces** behind a high-precision, low-latency interface.
+Unlike brittle prototype wrappers, Lexis treats document Q&A as a distributed systems challenge: it combines **LlamaIndex vector embeddings**, **Google Gemini LLM streaming**, **distributed circuit breakers**, **verifiable page-exact citations**, and **isolated multi-tenant workspaces** behind a high-precision, low-latency interface.
 
 ### Why Lexis?
 
@@ -34,7 +34,7 @@ Unlike brittle prototype wrappers, Lexis treats document Q&A as a distributed sy
 |---|---|---|
 | **Retrieval Precision** | Naive vector-only top-k search | **Hybrid Retrieval (v1.2)**: Gemini dense vectors + `BM25Okapi` sparse matching + RRF + FlashRank ONNX cross-encoder |
 | **Query Latency & Cost** | Re-runs full RAG + LLM on repeat questions | **Semantic Caching (v1.3)**: O(1) exact hash + Redis/`numpy` `float32` cosine similarity cache (no RediSearch required) |
-| **Complex Reasoning** | Single-shot query even for multi-part questions | **Agentic Query Routing (v1.4)**: Fast-path gate + Gemini/Groq JSON planner decomposing complex inquiries |
+| **Complex Reasoning** | Single-shot query even for multi-part questions | **Agentic Query Routing (v1.4)**: Fast-path gate + Gemini JSON planner decomposing complex inquiries |
 | **Citation Grounding** | Vague hallucinations; unverified text quotes | Exact `[Page X]` token-level citations linked to verifiable excerpts |
 | **Data Durability** | Ephemeral indices lost on server restart | Two-tier durability: local hot memory + Tigris (S3) index snapshots with `retrieval_meta.json` |
 | **Context Expansion** | Confined strictly to uploaded documents | Hybrid intelligence: local document search + real-time live web search (Tavily) |
@@ -67,7 +67,7 @@ flowchart TD
         PARSER["Document Ingestion\n(SentenceSplitter · Gemini Embeddings)"]
         HYBRID["Hybrid Retrieval Engine (v1.2)\n(Dense Vector + BM25Okapi → RRF → FlashRank)"]
         WEB["Tavily Web Search Layer\n(Live Market & External Context)"]
-        LLM_ROUTER["Provider Router\n(Gemini 2.5 Flash · Groq Llama 3.3)"]
+        LLM_ROUTER["Provider Router\n(Gemini 2.5 Flash)"]
     end
 
     subgraph Persistence ["Durability & Storage Subsystem"]
@@ -108,9 +108,9 @@ flowchart TD
 |---|---|---|
 | **Hybrid Retrieval (v1.2)** | **Gemini dense + `BM25Okapi` → RRF → FlashRank ONNX** | Combines semantic recall with exact acronym/clause matching via weighted Reciprocal Rank Fusion (`k=60`), re-ranked by `ms-marco-MiniLM-L-12-v2` (~34 MB ONNX CPU model, Render-friendly). Legacy `MockEmbedding(1536)` indices degrade gracefully to BM25 via `retrieval_meta.json` compatibility checks. |
 | **Semantic Caching (v1.3)** | **Universal Redis + `numpy` `float32` cosine scan** | Works on standard Redis, Upstash, and Render without requiring RediSearch (`FT.CREATE`). Uses an O(1) normalized-query exact fast path before computing embeddings, reuses query vectors on miss, enforces per-scope LRU caps via Redis `ZSET`, and fails open with a 30s offline cooldown. |
-| **Agentic Routing (v1.4)** | **Adaptive fast-path + LLM JSON planner + heuristic fallback** | Simple questions skip planning with `<0.1ms` overhead. Complex/comparative/multi-hop or doc+web recency queries are decomposed by Gemini/Groq (8s timeout) into 2–4 targeted sub-queries, with deterministic rule-based decomposition fallback when offline or mocked. |
+| **Agentic Routing (v1.4)** | **Adaptive fast-path + LLM JSON planner + heuristic fallback** | Simple questions skip planning with `<0.1ms` overhead. Complex/comparative/multi-hop or doc+web recency queries are decomposed by Gemini (8s timeout) into 2–4 targeted sub-queries, with deterministic rule-based decomposition fallback when offline or mocked. |
 | **Index Topology** | **Per-document `VectorStoreIndex`** (`{user_id}/{doc_id}`) | Prioritizes **strict tenant/document isolation** and **O(1) TTL/deletion** (`shutil.rmtree` + S3 prefix delete) with zero metadata-filter leakage risk. Cross-document workspaces fan out `retrieve_context()` in parallel (`asyncio.gather`) across up to 4 documents and cross-encoder re-rank the merged pool. |
-| **LLM Routing** | **Gemini 2.5 Flash & Groq Llama 3.3** | Pairs Gemini Flash's low cost and large context window with Groq's (`llama-3.3-70b-versatile`) sub-second LPU inference. Query planner supports cross-provider fallback; chat streaming supports selecting either provider per session. |
+| **LLM Routing** | **Gemini 2.5 Flash** | Gemini Flash provides low cost and large context window for all LLM streaming. |
 | **Fault Tolerance** | **Rolling-window Circuit Breaker** (`deque` timestamps) | Evicting failures older than `rolling_window` (60s) ensures breakers trip (`CLOSED → OPEN`) only on sustained bursts, then probe recovery (`HALF-OPEN → CLOSED`) after `recovery_timeout` (30s). |
 | **TTL Governance** | **In-process APScheduler** (12h interval) | Handles multi-system expiration atomically across NeonDB, Tigris S3 original files + `indices/` backups, local vector directories, semantic cache entries, and 48h warning notifications. |
 
@@ -125,7 +125,7 @@ Every query fuses **Gemini dense embeddings (`gemini-embedding-001`, 768d)** wit
 Repeated or paraphrased questions scoped to the same `(user_id, active_doc_ids, provider, retrieval_mode)` are served from Redis via an O(1) normalized exact-match fast path or vectorized `numpy` cosine similarity scan (`float32` unit vectors). Web-search queries automatically bypass the cache; deletions, expirations, and account purges invalidate affected entries immediately. Live hit rates and a **Clear Cache** control live in Settings.
 
 ### 3. Agentic Query Routing (v1.4)
-A fast deterministic complexity classifier routes simple questions through the direct fast-path with zero extra LLM calls. Complex, comparative, multi-question, or doc+web recency queries are decomposed into targeted sub-queries (Gemini/Groq JSON planner with rule-based fallback), fanned out across documents/web sources, and displayed live via a collapsible **`Plan · N steps`** UI expander.
+A fast deterministic complexity classifier routes simple questions through the direct fast-path with zero extra LLM calls. Complex, comparative, multi-question, or doc+web recency queries are decomposed into targeted sub-queries (Gemini JSON planner with rule-based fallback), fanned out across documents/web sources, and displayed live via a collapsible **`Plan · N steps`** UI expander.
 
 ### 4. Verifiable Source Citation Engine
 Every token streamed by the model is grounded against indexed document chunks. Responses generate interactive `[Page X]` and `[Web N]` citation badges that expand into verbatim excerpts, proving source provenance and eliminating hallucination risk.
@@ -145,7 +145,7 @@ Documents carry a 7-day retention TTL. A background scheduler scans every 12 hou
 - **Node.js 18+** & `npm`
 - **PostgreSQL** (local or serverless like [NeonDB](https://neon.tech))
 - **Redis** (local or hosted like [Upstash](https://upstash.com))
-- At least one API key: [Google Gemini](https://ai.google.dev/) or [Groq](https://console.groq.com/)
+- At least one API key: [Google Gemini](https://ai.google.dev/)
 
 ---
 
@@ -175,9 +175,6 @@ ACCESS_TOKEN_EXPIRE_MINUTES=60
 
 # ── Primary LLM (Google Gemini) ───────────────────────────
 GEMINI_API_KEY=your-gemini-api-key
-
-# ── Fallback LLM (Groq) ───────────────────────────────────
-GROQ_API_KEY=your-groq-api-key
 
 # ── Storage & Durability (Tigris / S3) ─────────────────────
 S3_BUCKET_NAME=lexis
@@ -367,7 +364,7 @@ cd frontend && npm run build
 - [x] **v1.1 (Brand & Identity):** Refractive Prism vector system, xAI frontier lab design system, zero-slop UI.
 - [x] **v1.2 (Hybrid Retrieval):** Fusion of dense vector search (Gemini `gemini-embedding-001`) with sparse `BM25Okapi` keyword matching + FlashRank ONNX cross-encoder re-ranking.
 - [x] **v1.3 (Semantic Caching):** Sub-millisecond exact & Redis/`numpy` `float32` cosine similarity response caching for duplicate and paraphrased questions.
-- [x] **v1.4 (Agentic Query Routing):** Adaptive fast-path gate + Gemini/Groq JSON query planner decomposing complex questions into multi-step search plans with live SSE UI.
+- [x] **v1.4 (Agentic Query Routing):** Adaptive fast-path gate + Gemini JSON query planner decomposing complex questions into multi-step search plans with live SSE UI.
 - [ ] **v2.0 (Multimodal Vision):** OCR table extraction and chart comprehension from multi-page PDFs.
 
 ---

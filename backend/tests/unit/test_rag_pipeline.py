@@ -59,8 +59,7 @@ def test_property_summary_within_length_bounds_when_llm_succeeds(
 
     with patch("app.rag.pipeline.genai.configure"), \
          patch("app.rag.pipeline.genai.GenerativeModel", return_value=mock_model), \
-         patch.object(settings, "GEMINI_API_KEY", "mock-key"), \
-         patch.object(settings, "GROQ_API_KEY", None):
+         patch.object(settings, "GEMINI_API_KEY", "mock-key"):
 
         result = generate_summary(input_text, filename)
 
@@ -84,27 +83,22 @@ def test_property_summary_within_length_bounds_when_llm_succeeds(
     filename=st.just("test_document.txt"),
 )
 @h_settings(max_examples=50)
-def test_property_summary_empty_string_when_both_providers_fail(input_text, filename):
+def test_property_summary_empty_string_when_gemini_fails(input_text, filename):
     """
-    Property 13 (Part B): When both Gemini and Groq raise exceptions,
+    Property 13 (Part B): When Gemini raises an exception,
     generate_summary must return an empty string — never raise.
     """
     with patch.object(settings, "GEMINI_API_KEY", "mock-key"), \
-         patch.object(settings, "GROQ_API_KEY", "mock-groq-key"), \
          patch("app.rag.pipeline.genai.configure"), \
          patch(
              "app.rag.pipeline.genai.GenerativeModel",
              side_effect=Exception("Gemini connection error"),
-         ), \
-         patch(
-             "app.rag.pipeline.Groq",
-             side_effect=Exception("Groq connection error"),
          ):
 
         result = generate_summary(input_text, filename)
 
     assert result == "", (
-        f"Expected empty string on total provider failure, got: {result!r}"
+        f"Expected empty string on provider failure, got: {result!r}"
     )
 
 
@@ -118,8 +112,7 @@ def test_property_summary_empty_string_when_no_api_keys(input_text, filename):
     Property 13 (Part C): When no API keys are configured,
     generate_summary must return an empty string without raising.
     """
-    with patch.object(settings, "GEMINI_API_KEY", None), \
-         patch.object(settings, "GROQ_API_KEY", None):
+    with patch.object(settings, "GEMINI_API_KEY", None):
 
         result = generate_summary(input_text, filename)
 

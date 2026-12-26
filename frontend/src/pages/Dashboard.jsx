@@ -330,7 +330,7 @@ const Dashboard = () => {
   const [queryText, setQueryText] = useState('');
   const [provider, setProvider] = useState(() => {
     const saved = localStorage.getItem('lexis_selected_model');
-    return saved === 'groq' ? 'groq' : 'gemini';
+    return 'gemini';
   });
 
   // Upload state

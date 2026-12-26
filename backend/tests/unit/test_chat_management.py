@@ -128,7 +128,7 @@ def test_property_original_name_preservation(initial_title, new_display_name):
 # Property 14: Default Provider Fallback Logic
 # =====================================================================
 
-@given(st.sampled_from(['gemini', 'groq']) | st.none())
+@given(st.sampled_from(['gemini']) | st.none())
 def test_property_default_provider_fallback(last_provider):
     """
     Hypothesis test asserting that the provider defaults to last_provider if set,
@@ -136,7 +136,7 @@ def test_property_default_provider_fallback(last_provider):
     """
     resolved_provider = last_provider if last_provider else 'gemini'
     
-    assert resolved_provider in ['gemini', 'groq']
+    assert resolved_provider in ['gemini']
     if last_provider:
         assert resolved_provider == last_provider
     else:

@@ -121,7 +121,6 @@ from app.rag.pipeline import generate_summary
 def test_generate_summary_gemini_success(mock_configure, mock_model_class, monkeypatch):
     """Verify that generate_summary successfully uses Gemini when API key is set."""
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "dummy-gemini-key")
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "")
 
     mock_model = MagicMock()
     mock_response = MagicMock()
@@ -136,50 +135,10 @@ def test_generate_summary_gemini_success(mock_configure, mock_model_class, monke
     mock_model.generate_content.assert_called_once()
 
 
-@patch("app.rag.pipeline.Groq")
-@patch("app.rag.pipeline.genai.GenerativeModel")
-def test_generate_summary_gemini_fails_groq_success(mock_genai_model, mock_groq_class, monkeypatch):
-    """Verify that generate_summary falls back to Groq if Gemini fails."""
-    monkeypatch.setattr(settings, "GEMINI_API_KEY", "dummy-gemini-key")
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "dummy-groq-key")
-
-    # Make Gemini raise exception
-    mock_genai_model.side_effect = Exception("Gemini connection error")
-
-    # Mock Groq client
-    mock_groq_client = MagicMock()
-    mock_completion = MagicMock()
-    mock_choice = MagicMock()
-    mock_choice.message.content = "This is a Groq summary"
-    mock_completion.choices = [mock_choice]
-    mock_groq_client.chat.completions.create.return_value = mock_completion
-    mock_groq_class.return_value = mock_groq_client
-
-    summary = generate_summary("Some document content", "test.txt")
-    assert summary == "This is a Groq summary"
-    mock_groq_class.assert_called_once_with(api_key="dummy-groq-key")
-
-
-@patch("app.rag.pipeline.Groq")
-@patch("app.rag.pipeline.genai.GenerativeModel")
-def test_generate_summary_all_fails(mock_genai_model, mock_groq_class, monkeypatch):
-    """Verify that generate_summary returns empty string when both APIs fail."""
-    monkeypatch.setattr(settings, "GEMINI_API_KEY", "dummy-gemini-key")
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "dummy-groq-key")
-
-    mock_genai_model.side_effect = Exception("Gemini error")
-    mock_groq_client = MagicMock()
-    mock_groq_client.chat.completions.create.side_effect = Exception("Groq error")
-    mock_groq_class.return_value = mock_groq_client
-
-    summary = generate_summary("Some document content", "test.txt")
-    assert summary == ""
-
 
 def test_generate_summary_no_keys(monkeypatch):
     """Verify that generate_summary returns empty string immediately if no keys are set."""
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "")
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "")
 
     summary = generate_summary("Some document content", "test.txt")
     assert summary == ""
@@ -190,7 +149,6 @@ def test_generate_summary_no_keys(monkeypatch):
 def test_generate_summary_truncates_input(mock_configure, mock_model_class, monkeypatch):
     """Verify that generate_summary truncates input text to 10,000 characters."""
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "dummy-gemini-key")
-    monkeypatch.setattr(settings, "GROQ_API_KEY", "")
 
     mock_model = MagicMock()
     mock_response = MagicMock()

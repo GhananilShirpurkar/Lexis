@@ -2,7 +2,6 @@ import asyncio
 import logging
 from typing import AsyncGenerator
 from google import genai
-from groq import AsyncGroq
 from app.config import settings
 
 logger = logging.getLogger(__name__)
@@ -146,63 +145,5 @@ async def stream_gemini(prompt: str) -> AsyncGenerator[str, None]:
             raise LLMUnavailableError(f"Google GenAI API streaming failed: {e}")
 
     # Fallback to mock only if FORCE_MOCK_LLM or GEMINI_API_KEY is not configured
-    async for chunk in stream_mock(prompt):
-        yield chunk
-
-async def stream_groq(prompt: str) -> AsyncGenerator[str, None]:
-    """
-    Streams response from Groq official model protected by llm_breaker circuit breaker.
-    """
-    from app.core.circuit_breaker import llm_breaker, CircuitBreakerOpenException
-
-    if settings.FORCE_MOCK_LLM or not settings.GROQ_API_KEY:
-        async for chunk in stream_mock(prompt):
-            yield chunk
-        return
-
-    import time
-    now = time.time()
-    if llm_breaker.state == "OPEN":
-        if now - llm_breaker.last_state_change > llm_breaker.recovery_timeout:
-            llm_breaker.state = "HALF-OPEN"
-            llm_breaker.last_state_change = now
-        else:
-            raise CircuitBreakerOpenException(
-                "llm_provider",
-                "AI service temporarily unavailable. Please try again shortly."
-            )
-
-    async with llm_breaker.semaphore:
-        try:
-            client = AsyncGroq(api_key=settings.GROQ_API_KEY)
-            for model_name in ["llama-3.3-70b-versatile", "llama3-8b-8192", "mixtral-8x7b-32768"]:
-                try:
-                    response = await client.chat.completions.create(
-                        messages=[{"role": "user", "content": prompt}],
-                        model=model_name,
-                        stream=True,
-                    )
-                    has_yielded = False
-                    async for chunk in response:
-                        if chunk.choices and chunk.choices[0].delta.content:
-                            has_yielded = True
-                            yield chunk.choices[0].delta.content
-                    if has_yielded:
-                        llm_breaker._record_success()
-                        return
-                except Exception as groq_m_err:
-                    logger.error(f"model {model_name} failed: {type(groq_m_err).__name__}: {repr(groq_m_err)}", exc_info=True)
-                    continue
-            llm_breaker._record_failure(Exception("All Groq models failed"))
-            raise LLMUnavailableError("All Groq models failed to respond")
-        except CircuitBreakerOpenException as cbo:
-            raise cbo
-        except LLMUnavailableError as lue:
-            raise lue
-        except Exception as e:
-            llm_breaker._record_failure(e)
-            logger.error(f"Groq API streaming failed: {type(e).__name__}: {repr(e)}", exc_info=True)
-            raise LLMUnavailableError(f"Groq API streaming failed: {e}")
-
     async for chunk in stream_mock(prompt):
         yield chunk

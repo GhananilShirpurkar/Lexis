@@ -386,13 +386,13 @@ async def submit_message(
         provider = payload.provider
         if not provider:
             provider = chat.last_provider or "gemini"
-        if provider not in ["gemini", "groq"]:
+        if provider not in ["gemini"]:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
                     "error": {
                         "code": "INVALID_PROVIDER",
-                        "message": f"Unsupported provider: {provider}. Supported: gemini, groq"
+                        "message": f"Unsupported provider: {provider}. Supported: gemini"
                     }
                 }
             )
@@ -430,13 +430,13 @@ async def submit_message(
         provider = payload.provider
         if not provider:
             provider = chat.last_provider or "gemini"
-        if provider not in ["gemini", "groq"]:
+        if provider not in ["gemini"]:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
                     "error": {
                         "code": "INVALID_PROVIDER",
-                        "message": f"Unsupported provider: {provider}. Supported: gemini, groq"
+                        "message": f"Unsupported provider: {provider}. Supported: gemini"
                     }
                 }
             )
@@ -505,13 +505,13 @@ async def submit_message(
         provider = chat.last_provider or "gemini"
 
     # Validate provider name
-    if provider not in ["gemini", "groq"]:
+    if provider not in ["gemini"]:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
                 "error": {
                     "code": "INVALID_PROVIDER",
-                    "message": f"Unsupported provider: {provider}. Supported: gemini, groq"
+                    "message": f"Unsupported provider: {provider}. Supported: gemini"
                 }
             }
         )

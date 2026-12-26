@@ -253,12 +253,6 @@ const SettingsPage = () => {
       badge: 'Deep Reasoning',
       desc: 'Highest intelligence for complex legal contracts, multi-file research, and deep synthesis.' 
     },
-    { 
-      id: 'groq-llama-3', 
-      name: 'Groq Llama 3', 
-      badge: 'Ultra Fast Speed',
-      desc: 'Sub-second inference speed for quick factual lookups.' 
-    }
   ];
 
   const tabs = [

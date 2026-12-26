@@ -20,7 +20,7 @@ from app.models.citation import Citation
     chat_id=st.uuids(),
     user_id=st.integers(min_value=1, max_value=100000),
     content=st.text(min_size=1, max_size=100),
-    provider=st.sampled_from(["gemini", "groq"]),
+    provider=st.sampled_from(["gemini"]),
     doc_id=st.uuids(),
 )
 @h_settings(max_examples=50)

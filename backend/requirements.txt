@@ -8,7 +8,6 @@ passlib[bcrypt]
 boto3
 llama-index
 google-genai>=0.3.0
-groq
 apscheduler
 pydantic
 pydantic-settings

@@ -8,13 +8,6 @@ export const models = [
     name: 'Gemini Flash',
     description: 'Fast, high-accuracy synthesis with large context window',
     tags: ['Fast', 'Large context']
-  },
-  {
-    id: 'groq-llama-3.3',
-    value: 'groq',
-    name: 'Groq Llama 3.3',
-    description: 'Ultra-fast LPU inference, open weights architecture',
-    tags: ['Fastest', '70B']
   }
 ];
 

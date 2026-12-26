@@ -1,7 +1,7 @@
 """
 Agentic Query Routing & Multi-Step Planner (v1.4):
 - Zero-overhead deterministic complexity gate (simple questions take the direct fast-path)
-- LLM-powered JSON query planner (Gemini ↔ Groq fallback with strict timeout)
+- LLM-powered JSON query planner (Gemini fallback with strict timeout)
 - Deterministic rule-based decomposition fallback (multi-question, comparison, compound clauses)
 - Safe validation & clamping to max_sub_queries and allowed sources ("doc" | "web" | "both")
 """
@@ -211,16 +211,8 @@ async def expand_query_llm(
     )
 
     candidates: list[tuple[str, Any]] = []
-    if provider == "groq":
-        if settings.GROQ_API_KEY:
-            candidates.append(("llm_groq", _call_groq_expansion))
-        if settings.GEMINI_API_KEY:
-            candidates.append(("llm_gemini", _call_gemini_expansion))
-    else:
-        if settings.GEMINI_API_KEY:
-            candidates.append(("llm_gemini", _call_gemini_expansion))
-        if settings.GROQ_API_KEY:
-            candidates.append(("llm_groq", _call_groq_expansion))
+    if settings.GEMINI_API_KEY:
+        candidates.append(("llm_gemini", _call_gemini_expansion))
 
     for label, fn in candidates:
         try:
@@ -251,21 +243,6 @@ def _call_gemini_expansion(prompt: str) -> str:
     raise RuntimeError("All Gemini expansion models failed")
 
 
-def _call_groq_expansion(prompt: str) -> str:
-    from groq import Groq
-
-    client = Groq(api_key=settings.GROQ_API_KEY)
-    for model_name in ("llama-3.3-70b-versatile", "llama3-8b-8192"):
-        try:
-            completion = client.chat.completions.create(
-                messages=[{"role": "user", "content": prompt}],
-                model=model_name,
-            )
-            if completion and completion.choices and completion.choices[0].message.content:
-                return completion.choices[0].message.content
-        except Exception as err:
-            logger.warning(f"Groq expansion model {model_name} failed: {err}")
-    raise RuntimeError("All Groq expansion models failed")
 
 
 def _parse_expansion_json(raw_text: str, max_expansions: int) -> list[str] | None:
@@ -318,7 +295,7 @@ async def expand_query(
 
     variants: list[str] = [query]
 
-    if use_llm and (settings.GEMINI_API_KEY or settings.GROQ_API_KEY):
+    if use_llm and settings.GEMINI_API_KEY:
         llm_variants = await expand_query_llm(query, provider, max_expansions)
         for v in llm_variants:
             if v and v not in variants:
@@ -510,7 +487,7 @@ def _heuristic_decompose(
     return steps
 
 
-# ─── LLM Query Planner (Gemini ↔ Groq) ──────────────────────────────────────
+# ─── LLM Query Planner (Gemini) ──────────────────────────────────────
 
 
 def _parse_and_validate_plan(
@@ -609,21 +586,6 @@ def _call_gemini_planner(prompt: str) -> str:
     raise RuntimeError("All Gemini planner models failed")
 
 
-def _call_groq_planner(prompt: str) -> str:
-    from groq import Groq
-
-    client = Groq(api_key=settings.GROQ_API_KEY)
-    for model_name in ("llama-3.3-70b-versatile", "llama3-8b-8192"):
-        try:
-            completion = client.chat.completions.create(
-                messages=[{"role": "user", "content": prompt}],
-                model=model_name,
-            )
-            if completion and completion.choices and completion.choices[0].message.content:
-                return completion.choices[0].message.content
-        except Exception as err:
-            logger.warning(f"Groq planner model {model_name} failed: {err}")
-    raise RuntimeError("All Groq planner models failed")
 
 
 async def _plan_with_llm(
@@ -646,16 +608,8 @@ async def _plan_with_llm(
     timeout = max(2.0, float(settings.AGENTIC_PLANNER_TIMEOUT_SECONDS))
 
     candidates: list[tuple[str, Any]] = []
-    if provider == "groq":
-        if settings.GROQ_API_KEY:
-            candidates.append(("llm_groq", _call_groq_planner))
-        if settings.GEMINI_API_KEY:
-            candidates.append(("llm_gemini", _call_gemini_planner))
-    else:
-        if settings.GEMINI_API_KEY:
-            candidates.append(("llm_gemini", _call_gemini_planner))
-        if settings.GROQ_API_KEY:
-            candidates.append(("llm_groq", _call_groq_planner))
+    if settings.GEMINI_API_KEY:
+        candidates.append(("llm_gemini", _call_gemini_planner))
 
     for label, fn in candidates:
         try:
@@ -691,7 +645,7 @@ async def plan_query(
     """
     Produces an executable search plan for a user inquiry.
     - Simple queries take the zero-overhead 'fast_path'.
-    - Complex queries attempt the LLM JSON planner (Gemini ↔ Groq) with timeout,
+    - Complex queries attempt the LLM JSON planner (Gemini) with timeout,
       falling back to deterministic rule-based decomposition.
     """
     use_routing = settings.AGENTIC_ROUTING_ENABLED if enabled is None else bool(enabled)

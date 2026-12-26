@@ -512,7 +512,7 @@ const ProfilePage = () => {
                   <span>Inference Engine</span>
                 </span>
                 <span className="telemetry-value" style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--color-accent-sunset)' }}>
-                  Gemini / Groq
+                  Gemini
                 </span>
               </div>
             </div>

@@ -2,7 +2,7 @@ import pytest
 import asyncio
 from unittest.mock import patch, MagicMock, AsyncMock
 from hypothesis import given, strategies as st, settings as h_settings
-from app.rag.providers import _with_retry, LLMUnavailableError, stream_gemini, stream_groq
+from app.rag.providers import _with_retry, LLMUnavailableError, stream_gemini
 from app.config import settings
 
 # ---------------------------------------------------------------------------
@@ -68,13 +68,4 @@ async def test_stream_gemini_missing_key():
     with patch.object(settings, "GEMINI_API_KEY", ""):
         with pytest.raises(LLMUnavailableError, match="Gemini API key not configured"):
             async for _ in stream_gemini("test prompt"):
-                pass
-
-
-@pytest.mark.asyncio
-async def test_stream_groq_missing_key():
-    """Verify stream_groq raises LLMUnavailableError when GROQ_API_KEY is not configured."""
-    with patch.object(settings, "GROQ_API_KEY", None):
-        with pytest.raises(LLMUnavailableError, match="Groq API key not configured"):
-            async for _ in stream_groq("test prompt"):
                 pass

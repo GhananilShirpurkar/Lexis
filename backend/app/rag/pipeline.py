@@ -28,7 +28,6 @@ from app.rag.text_utils import sanitize_text
 from app.storage.r2_client import delete_file, get_r2_client
 import logging
 from google import genai
-from groq import Groq
 
 logger = logging.getLogger(__name__)
 
@@ -401,8 +400,8 @@ SUMMARIZATION_PROMPT = (
 def generate_summary(text: str, filename: str) -> str:
     """
     Generates a summary of the document using LLM.
-    Attempts Gemini first (via modern google.genai SDK), falls back to Groq,
-    and falls back to an algorithmic summary if unconfigured or failed.
+    Attempts Gemini via the modern google.genai SDK, and falls back
+    to an algorithmic summary if unconfigured or failed.
     """
     if settings.FORCE_MOCK_LLM:
         return f"Simulated summary for '{filename}': The document details key concepts and references with an overall size of {len(text)} characters. Eager-loaded in vector index and ready for search queries."
@@ -410,7 +409,7 @@ def generate_summary(text: str, filename: str) -> str:
     truncated_text = text[:10000]
     prompt = SUMMARIZATION_PROMPT.format(filename=filename, text=truncated_text)
 
-    # 1. Try Gemini via modern google.genai SDK
+    # Try Gemini via modern google.genai SDK
     if settings.GEMINI_API_KEY:
         try:
             client = genai.Client(api_key=settings.GEMINI_API_KEY, http_options={"timeout": 30000})
@@ -427,28 +426,6 @@ def generate_summary(text: str, filename: str) -> str:
                     continue
         except Exception as e:
             logger.error(f"google.genai summarization failed: {type(e).__name__}: {repr(e)}", exc_info=True)
-
-    # 2. Try Groq (Fallback)
-    if settings.GROQ_API_KEY:
-        try:
-            client = Groq(api_key=settings.GROQ_API_KEY)
-            for m in ["llama-3.3-70b-versatile", "llama3-8b-8192", "mixtral-8x7b-32768"]:
-                try:
-                    completion = client.chat.completions.create(
-                        messages=[{"role": "user", "content": prompt}],
-                        model=m,
-                    )
-                    if completion and completion.choices and completion.choices[0].message.content:
-                        return completion.choices[0].message.content.strip()
-                except Exception as m_err:
-                    logger.error(f"model {m} failed: {type(m_err).__name__}: {repr(m_err)}", exc_info=True)
-                    err_str = str(m_err).lower()
-                    if any(term in err_str for term in ["401", "403", "invalid_api_key", "unauthorized"]):
-                        break
-                    continue
-        except Exception as e:
-            logger.error(f"Groq summarization failed: {type(e).__name__}: {repr(e)}", exc_info=True)
-
     # 3. Dynamic excerpt fallback if API unavailable
     lines = [line.strip() for line in text.split('\n') if line.strip()]
     summary_excerpt = " ".join(lines[:3]) if lines else text[:300]
@@ -1265,14 +1242,12 @@ async def query(
     prompt = format_plan_instructions(query_plan) + prompt
 
     # 5. Stream LLM tokens
-    from app.rag.providers import stream_gemini, stream_groq, LLMUnavailableError
+    from app.rag.providers import stream_gemini, LLMUnavailableError
     from app.core.circuit_breaker import CircuitBreakerOpenException
     full_response = ""
     try:
         if provider == "gemini":
             stream_gen = stream_gemini(prompt)
-        elif provider == "groq":
-            stream_gen = stream_groq(prompt)
         else:
             yield f"data: {json.dumps({'type': 'error', 'code': 'INVALID_PROVIDER', 'message': f'Unsupported provider: {provider}'})}\n\n"
             return
@@ -1630,14 +1605,12 @@ async def query_unified(
     prompt = format_plan_instructions(query_plan) + prompt
 
     # 5. Stream LLM tokens
-    from app.rag.providers import stream_gemini, stream_groq, LLMUnavailableError
+    from app.rag.providers import stream_gemini, LLMUnavailableError
     from app.core.circuit_breaker import CircuitBreakerOpenException
     full_response = ""
     try:
         if provider == "gemini":
             stream_gen = stream_gemini(prompt)
-        elif provider == "groq":
-            stream_gen = stream_groq(prompt)
         else:
             yield f"data: {json.dumps({'type': 'error', 'code': 'INVALID_PROVIDER', 'message': f'Unsupported provider: {provider}'})}\n\n"
             return
@@ -2022,15 +1995,13 @@ async def query_workspace(
     prompt = format_plan_instructions(query_plan) + system_prompt + f"User Inquiry: {user_message}"
 
     # 7. Stream LLM tokens
-    from app.rag.providers import stream_gemini, stream_groq, LLMUnavailableError
+    from app.rag.providers import stream_gemini, LLMUnavailableError
     from app.core.circuit_breaker import CircuitBreakerOpenException
 
     full_response = ""
     try:
         if provider == "gemini":
             stream_gen = stream_gemini(prompt)
-        elif provider == "groq":
-            stream_gen = stream_groq(prompt)
         else:
             yield f"data: {json.dumps({'type': 'error', 'code': 'INVALID_PROVIDER', 'message': f'Unsupported provider: {provider}'})}\n\n"
             return

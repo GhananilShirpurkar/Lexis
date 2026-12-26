@@ -24,7 +24,7 @@ const NavigationBar = ({
   const [notifications, setNotifications] = useState([]);
   const [model, setModel] = useState(() => {
     const saved = currentModel || localStorage.getItem('lexis_selected_model') || 'gemini';
-    return saved === 'groq' ? 'groq' : 'gemini';
+    return 'gemini';
   });
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const alertsRef = useRef(null);

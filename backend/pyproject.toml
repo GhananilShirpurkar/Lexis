@@ -19,7 +19,6 @@ dependencies = [
     "llama-index",
     "google-generativeai",
     "google-genai",
-    "groq",
     "apscheduler",
     "pydantic",
     "pydantic-settings",
