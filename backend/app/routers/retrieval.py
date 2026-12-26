@@ -6,6 +6,7 @@ contribution, rerank score) and retrieval telemetry statistics.
 """
 
 import logging
+import uuid
 from typing import Any
 from uuid import UUID
 
@@ -18,7 +19,8 @@ from app.models.document import Document
 from app.models.chat import Chat
 from app.rag.hybrid import hybrid_retrieve
 from app.rag.pipeline import retrieve_context, _last_retrieval_meta, _active_retrieval_config
-from app.rag.retrieval_telemetry import get_stats, reset_stats, adjust_threshold
+from app.rag.retrieval_telemetry import get_stats, reset_stats
+from app.rag.semantic_cache import adjust_threshold
 from app.config import settings
 
 logger = logging.getLogger(__name__)

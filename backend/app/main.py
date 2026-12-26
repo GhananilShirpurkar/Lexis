@@ -125,13 +125,27 @@ async def init_db():
 # Configure CORS origins
 # React + Vite development server usually runs on http://localhost:5173
 from app.config import settings
+import re
 
 origins = [
     "http://localhost:5173",
     "http://127.0.0.1:5173",
 ]
 if settings.CORS_ORIGINS:
-    origins.extend([o.strip() for o in settings.CORS_ORIGINS.split(",") if o.strip()])
+    for o in settings.CORS_ORIGINS.split(","):
+        o = o.strip()
+        if not o:
+            continue
+        # Reject wildcard origin when credentials are enabled (security risk)
+        if o == "*":
+            print("[SECURITY WARNING] CORS_ORIGINS contains '*' but allow_credentials=True. "
+                  "Wildcard origin ignored to prevent cross-origin credential leakage.")
+            continue
+        # Validate origin format (scheme://host[:port])
+        if not re.match(r"^https?://[^\s/]+", o):
+            print(f"[SECURITY WARNING] CORS_ORIGINS entry '{o}' is not a valid origin. Skipping.")
+            continue
+        origins.append(o)
 
 from app.middleware.compression import SelectiveGZipMiddleware
 

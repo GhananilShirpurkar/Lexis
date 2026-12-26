@@ -29,6 +29,41 @@ ALLOWED_MIME_TYPES = {
     "text/html",
 }
 
+# Magic byte signatures for document formats (first bytes of the file)
+DOCUMENT_MAGIC_BYTES = {
+    ".pdf": b"%PDF",
+    ".docx": b"PK\x03\x04",   # ZIP-based OpenXML
+    ".doc": b"\xD0\xCF\x11\xE0",  # OLE2 Compound Document
+    ".xlsx": b"PK\x03\x04",   # ZIP-based OpenXML
+    ".xls": b"\xD0\xCF\x11\xE0",  # OLE2 Compound Document
+    ".pptx": b"PK\x03\x04",   # ZIP-based OpenXML
+    ".ppt": b"\xD0\xCF\x11\xE0",  # OLE2 Compound Document
+    ".md": None,  # Plain text - no magic bytes
+    ".html": None,  # Plain text - no magic bytes
+    ".htm": None,  # Plain text - no magic bytes
+    ".txt": None,  # Plain text - no magic bytes
+}
+
+
+def _has_valid_document_signature(contents: bytes, content_type: str, filename: str) -> bool:
+    """Verifies leading magic bytes to reject spoofed Content-Type or extension.
+
+    Only checks formats with identifiable magic bytes. Plain text formats
+    (md, html, txt) are exempt since they have no fixed signature.
+    """
+    _, ext = os.path.splitext(filename.lower())
+    expected_sig = DOCUMENT_MAGIC_BYTES.get(ext)
+
+    # No signature defined for this extension — skip magic byte check
+    if expected_sig is None:
+        return True
+
+    if not contents:
+        return False
+
+    return contents.startswith(expected_sig)
+
+
 def validate_file(filename: str, content_type: str) -> None:
     """Validate that the file extension and MIME type belong to the whitelist.
     Explicitly rejects image, audio, and video types.
@@ -55,6 +90,36 @@ def validate_file(filename: str, content_type: str) -> None:
                 "error": {
                     "code": "INVALID_FILE_TYPE",
                     "message": f"File format '{ext}' with MIME type '{content_type}' is not supported."
+                }
+            }
+        )
+
+
+async def validate_file_signature(file: UploadFile, filename: str, content_type: str) -> None:
+    """Verify that the file's actual content matches its declared type via magic bytes.
+
+    Reads the first 8 bytes of the file and checks against known magic byte
+    signatures. The file pointer is reset to position 0 after reading.
+    """
+    _, ext = os.path.splitext(filename.lower())
+    expected_sig = DOCUMENT_MAGIC_BYTES.get(ext)
+
+    # No signature defined for plain text formats — skip
+    if expected_sig is None:
+        return
+
+    # Read first 8 bytes for signature check
+    header = await file.read(8)
+    await file.seek(0)  # Reset file pointer for subsequent reads
+
+    if not header.startswith(expected_sig):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": {
+                    "code": "INVALID_FILE_SIGNATURE",
+                    "message": f"File contents do not match the declared type '{content_type}'. "
+                               f"Possible spoofed file upload."
                 }
             }
         )

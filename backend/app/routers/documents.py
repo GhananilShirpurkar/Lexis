@@ -10,7 +10,7 @@ from sqlalchemy.future import select
 from app.db.session import get_db
 from app.models.document import Document
 from app.models.chat import Chat
-from app.documents.validation import validate_file, validate_file_size, calculate_expiry
+from app.documents.validation import validate_file, validate_file_size, validate_file_signature, calculate_expiry
 from app.storage.r2_client import upload_file, delete_file, delete_prefix, get_file_content
 from app.rag.pipeline import index_document
 from app.schemas.document import DocumentResponse, DocumentUpdate
@@ -97,6 +97,9 @@ async def upload_document(
 
     # 4. Read file bytes
     file_bytes = await file.read()
+    
+    # 4.5. Verify file contents match declared type via magic bytes
+    await validate_file_signature(file, safe_filename, file.content_type)
     
     # 5. Generate a unique document ID
     doc_id = uuid.uuid4()
