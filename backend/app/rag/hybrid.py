@@ -11,7 +11,6 @@ import hashlib
 import json
 import logging
 import os
-import pickle
 import re
 import threading
 from typing import Any
@@ -275,35 +274,56 @@ def save_bm25_model(
     tokenized_corpus: list[list[str]],
     node_ids: list[str],
 ) -> None:
-    """Persist the BM25Okapi model and corpus metadata to disk."""
+    """
+    Persist the BM25 model data as JSON to disk (no pickle).
+
+    Only safe, data-only structures are serialized: tokenized corpus,
+    node IDs, and corpus hash. The BM25Okapi model is rebuilt from the
+    tokenized corpus on load, avoiding pickle deserialization entirely.
+    This prevents remote code execution via crafted pickle payloads.
+    """
     try:
         os.makedirs(persist_dir, exist_ok=True)
         payload = {
-            "bm25": bm25,
             "tokenized_corpus": tokenized_corpus,
             "node_ids": node_ids,
             "corpus_hash": _corpus_hash(tokenized_corpus),
         }
-        with open(_bm25_model_path(persist_dir), "wb") as f:
-            pickle.dump(payload, f)
-        logger.debug(f"Saved BM25 model to {_bm25_model_path(persist_dir)}")
+        with open(_bm25_model_path(persist_dir), "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        logger.debug(f"Saved BM25 model (JSON) to {_bm25_model_path(persist_dir)}")
     except Exception as err:
         logger.warning(f"Failed to save BM25 model: {err}")
 
 
 def load_bm25_model(persist_dir: str) -> dict[str, Any] | None:
-    """Load a persisted BM25Okapi model if it exists and is valid."""
+    """
+    Load a persisted BM25 model data from JSON (no pickle).
+
+    Rebuilds the BM25Okapi model from the stored tokenized corpus,
+    eliminating the risk of arbitrary code execution from malicious
+    pickle payloads.
+    """
     path = _bm25_model_path(persist_dir)
     if not os.path.exists(path):
         return None
     try:
-        with open(path, "rb") as f:
-            payload = pickle.load(f)
+        with open(path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
         if not isinstance(payload, dict):
             return None
-        if "bm25" not in payload or "node_ids" not in payload:
+        if "tokenized_corpus" not in payload or "node_ids" not in payload:
             return None
-        return payload
+
+        # Rebuild BM25Okapi from tokenized corpus (no deserialization of objects)
+        bm25 = BM25Okapi(payload["tokenized_corpus"])
+
+        return {
+            "bm25": bm25,
+            "tokenized_corpus": payload["tokenized_corpus"],
+            "node_ids": payload["node_ids"],
+            "corpus_hash": payload.get("corpus_hash"),
+        }
     except Exception as err:
         logger.warning(f"Failed to load BM25 model from {path}: {err}")
         return None
