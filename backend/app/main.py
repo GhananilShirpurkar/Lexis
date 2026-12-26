@@ -161,6 +161,8 @@ app.add_middleware(
 )
 
 
+from fastapi import Request
+
 @app.middleware("http")
 async def security_headers_middleware(request: Request, call_next):
     """Add security headers to all responses."""
@@ -170,8 +172,6 @@ async def security_headers_middleware(request: Request, call_next):
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     return response
 
-
-from fastapi import Request
 
 @app.get("/health", tags=["Health Check"])
 @cached_endpoint(health_cache, "health")
