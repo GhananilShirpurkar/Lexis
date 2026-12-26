@@ -89,6 +89,9 @@ async def init_db():
             await conn.run_sync(Base.metadata.create_all, checkfirst=True)
             await conn.execute(text("ALTER TABLE citations ALTER COLUMN excerpt TYPE TEXT"))
             await conn.execute(text("ALTER TABLE messages ADD COLUMN IF NOT EXISTS web_sources JSONB"))
+            await conn.execute(text("ALTER TABLE documents ADD COLUMN IF NOT EXISTS indexing_status VARCHAR(50) DEFAULT 'indexed'"))
+            await conn.execute(text("ALTER TABLE documents ADD COLUMN IF NOT EXISTS chunk_config JSON"))
+            await conn.execute(text("ALTER TABLE documents ADD COLUMN IF NOT EXISTS embedding_model_version VARCHAR(100)"))
     except Exception as schema_err:
         print(f"[STARTUP ERROR] Non-destructive schema alignment failed (run 'alembic upgrade head'): {schema_err}")
 
