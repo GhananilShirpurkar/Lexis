@@ -44,6 +44,293 @@ _DIFF_PAIR_RE = re.compile(
     re.IGNORECASE,
 )
 
+# ─── Query Expansion / Rewriting (v2.0) ──────────────────────────────────────
+
+# Deterministic synonym map for query expansion (no LLM call required).
+# Maps common terms to related terms that may appear in document text.
+_QUERY_SYNONYMS: dict[str, list[str]] = {
+    "indemnification": ["liability", "compensation", "hold harmless", "damages"],
+    "liability": ["indemnification", "responsibility", "obligation", "damages"],
+    "confidential": ["proprietary", "non-disclosure", "NDA", "secret"],
+    "confidentiality": ["non-disclosure", "NDA", "proprietary information"],
+    "termination": ["expiration", "cancellation", "end", "sunset"],
+    "breach": ["violation", "default", "non-compliance"],
+    "payment": ["fee", "invoice", "compensation", "remittance"],
+    "warranty": ["guarantee", "representation", "covenant"],
+    "governing law": ["jurisdiction", "venue", "applicable law"],
+    "force majeure": ["act of god", "unforeseeable", "impossibility"],
+    "intellectual property": ["IP", "copyright", "patent", "trademark", "trade secret"],
+    "data security": ["cybersecurity", "data protection", "information security"],
+    "privacy": ["data privacy", "PII", "personal information"],
+    "indemnify": ["hold harmless", "defend", "compensate"],
+    "audit": ["review", "inspection", "examination"],
+    "compliance": ["adherence", "conformance", "regulatory"],
+    "royalty": ["licensing fee", "payment", "consideration"],
+    "assignment": ["transfer", "delegation", "novation"],
+    "waiver": ["release", "relinquishment", "disclaimer"],
+    "notice": ["notification", "communication", "alert"],
+    "effective date": ["commencement", "start date", "beginning"],
+    "term": ["duration", "period", "timeframe"],
+    "party": ["parties", "counterparty", "vendor", "customer"],
+    "agreement": ["contract", "deal", "arrangement", "understanding"],
+    "clause": ["section", "provision", "paragraph", "article"],
+    "amendment": ["modification", "change", "revision"],
+    "novelty": ["innovation", "originality", "invention"],
+    "infringement": ["violation", "unauthorized use", "piracy"],
+    "license": ["licence", "permission", "authorization", "permit"],
+    "exclusive": ["sole", "singular", "only"],
+    "non-exclusive": ["non-sole", "shared"],
+    "territory": ["region", "jurisdiction", "area", "domain"],
+    "exhibit": ["attachment", "appendix", "annex", "schedule"],
+    "recital": ["preamble", "whereas", "background"],
+    "covenant": ["promise", "commitment", "undertaking"],
+    "representation": ["statement", "assertion", "declaration"],
+    "survival": ["continuation", "persistence"],
+    "severability": ["invalidity", "unenforceability"],
+    "headline": ["title", "heading", "caption"],
+    "counterpart": ["copy", "duplicate", "replica"],
+    "governing": ["controlling", "applicable", "binding"],
+    "dispute": ["conflict", "controversy", "disagreement"],
+    "arbitration": ["mediation", "dispute resolution"],
+    "remedy": ["relief", "redress", "compensation"],
+    "damages": ["compensation", "indemnity", "reparation"],
+    "injunction": ["restraint", "order", "directive"],
+    "specific performance": ["enforcement", "compliance order"],
+    "force": ["power", "strength", "compulsion"],
+    "notice period": ["notice term", "advance notice"],
+    "material": ["significant", "substantial", "important"],
+    "adverse": ["negative", "detrimental", "harmful"],
+    "affiliate": ["subsidiary", "parent company", "related entity"],
+    "successor": ["assignee", "heir", "replacement"],
+    "burden": ["obligation", "responsibility", "duty"],
+    "benefit": ["advantage", "gain", "profit"],
+    "right": ["entitlement", "privilege", "prerogative"],
+    "obligation": ["duty", "responsibility", "commitment"],
+    "condition": ["requirement", "prerequisite", "stipulation"],
+    "term sheet": ["memorandum", "LOI", "letter of intent"],
+    "closing": ["completion", "settlement", "finalization"],
+    "escrow": ["trust", "holding", "deposit"],
+    "vesting": ["earning", "accrual", "gradual ownership"],
+    "dilution": ["reduction", "decrease", "ownership decrease"],
+    "valuation": ["appraisal", "assessment", "worth"],
+    "cap": ["limit", "ceiling", "maximum"],
+    "floor": ["minimum", "base", "bottom"],
+    "carve-out": ["exception", "exclusion", "carveout"],
+    "prior art": ["existing technology", "preceding invention"],
+    "non-obvious": ["inventive", "novel", "creative"],
+    "enablement": ["disclosure", "description", "specification"],
+    "best mode": ["preferred embodiment", "optimal method"],
+    "written description": ["specification", "disclosure"],
+    "claim construction": ["claim interpretation", "patent interpretation"],
+    "doctrine of equivalents": ["equivalent", "substantial similarity"],
+    "prosecution history": ["file wrapper", "application history"],
+    "continuation": ["divisional", "continuation-in-part"],
+    "provisional": ["temporary", "interim"],
+    "non-provisional": ["regular", "utility"],
+    "design patent": ["ornamental", "appearance"],
+    "utility patent": ["functional", "invention"],
+    "plant patent": ["asexual", "botanical"],
+}
+
+
+def expand_query_synonyms(
+    query: str,
+    max_expansions: int = 2,
+) -> list[str]:
+    """
+    Deterministic query expansion using a synonym map.
+
+    For each matched term in the query, generates an expanded query variant
+    where that term is replaced by its synonyms. Returns up to
+    `max_expansions` additional query variants (excluding the original).
+
+    This is zero-LLM-cost and works offline.
+    """
+    if not query or max_expansions <= 0:
+        return []
+
+    expansions: list[str] = []
+    query_lower = query.lower()
+
+    # Find terms that have synonyms and appear in the query
+    matched_terms = [
+        (term, syns)
+        for term, syns in _QUERY_SYNONYMS.items()
+        if term in query_lower
+    ]
+
+    # Sort by term length (longest first) to avoid partial overlaps
+    matched_terms.sort(key=lambda x: len(x[0]), reverse=True)
+
+    for term, syns in matched_terms:
+        if len(expansions) >= max_expansions:
+            break
+        # Use the first synonym that isn't already in the query
+        for syn in syns:
+            if syn.lower() in query_lower:
+                continue
+            expanded = re.sub(
+                re.escape(term),
+                syn,
+                query,
+                flags=re.IGNORECASE,
+                count=1,
+            )
+            if expanded != query and expanded not in expansions:
+                expansions.append(expanded)
+                break
+
+    return expansions
+
+
+async def expand_query_llm(
+    query: str,
+    provider: str = "gemini",
+    max_expansions: int = 2,
+) -> list[str]:
+    """
+    LLM-based query rewriting. Rewrites the query into `max_expansions`
+    paraphrased variants that use different terminology.
+
+    Falls back to synonym expansion on any failure.
+    """
+    from app.config import settings
+
+    if settings.FORCE_MOCK_LLM:
+        return expand_query_synonyms(query, max_expansions)
+
+    expansion_prompt = (
+        "You are a query expansion assistant. Rewrite the user's question into "
+        f"{max_expansions} different paraphrased versions that use alternative "
+        "terminology. Each version should be a standalone search query that could "
+        "retrieve relevant document chunks. Return ONLY a JSON array of strings, "
+        "no markdown fences, no commentary.\n\n"
+        f"Original query: {query}\n"
+        f"Max expansions: {max_expansions}\n\n"
+        'Example: ["paraphrase 1", "paraphrase 2"]'
+    )
+
+    candidates: list[tuple[str, Any]] = []
+    if provider == "groq":
+        if settings.GROQ_API_KEY:
+            candidates.append(("llm_groq", _call_groq_expansion))
+        if settings.GEMINI_API_KEY:
+            candidates.append(("llm_gemini", _call_gemini_expansion))
+    else:
+        if settings.GEMINI_API_KEY:
+            candidates.append(("llm_gemini", _call_gemini_expansion))
+        if settings.GROQ_API_KEY:
+            candidates.append(("llm_groq", _call_groq_expansion))
+
+    for label, fn in candidates:
+        try:
+            raw_text = await asyncio.wait_for(
+                asyncio.to_thread(fn, expansion_prompt), timeout=5.0
+            )
+            parsed = _parse_expansion_json(raw_text, max_expansions)
+            if parsed:
+                return parsed
+        except Exception as err:
+            logger.warning(f"Query expansion ({label}) failed: {err}")
+
+    # Fallback to deterministic synonym expansion
+    return expand_query_synonyms(query, max_expansions)
+
+
+def _call_gemini_expansion(prompt: str) -> str:
+    from google import genai
+
+    client = genai.Client(api_key=settings.GEMINI_API_KEY, http_options={"timeout": 8000})
+    for model_name in ("gemini-2.5-flash", "gemini-1.5-flash"):
+        try:
+            res = client.models.generate_content(model=model_name, contents=prompt)
+            if res and res.text:
+                return res.text
+        except Exception as err:
+            logger.warning(f"Gemini expansion model {model_name} failed: {err}")
+    raise RuntimeError("All Gemini expansion models failed")
+
+
+def _call_groq_expansion(prompt: str) -> str:
+    from groq import Groq
+
+    client = Groq(api_key=settings.GROQ_API_KEY)
+    for model_name in ("llama-3.3-70b-versatile", "llama3-8b-8192"):
+        try:
+            completion = client.chat.completions.create(
+                messages=[{"role": "user", "content": prompt}],
+                model=model_name,
+            )
+            if completion and completion.choices and completion.choices[0].message.content:
+                return completion.choices[0].message.content
+        except Exception as err:
+            logger.warning(f"Groq expansion model {model_name} failed: {err}")
+    raise RuntimeError("All Groq expansion models failed")
+
+
+def _parse_expansion_json(raw_text: str, max_expansions: int) -> list[str] | None:
+    """Parse a JSON array of expansion strings from LLM output."""
+    try:
+        cleaned = (raw_text or "").strip()
+        if cleaned.startswith("```"):
+            cleaned = re.sub(r"^```(?:json)?", "", cleaned, flags=re.IGNORECASE).strip()
+            cleaned = re.sub(r"```$", "", cleaned).strip()
+        parsed = json.loads(cleaned)
+        if not isinstance(parsed, list):
+            return None
+        result = [str(s).strip() for s in parsed if isinstance(s, str) and s.strip()]
+        return result[:max_expansions] if result else None
+    except (json.JSONDecodeError, ValueError):
+        match = re.search(r"\[.*\]", raw_text or "", re.DOTALL)
+        if match:
+            try:
+                parsed = json.loads(match.group(0))
+                if isinstance(parsed, list):
+                    result = [str(s).strip() for s in parsed if isinstance(s, str) and s.strip()]
+                    return result[:max_expansions] if result else None
+            except (json.JSONDecodeError, ValueError):
+                pass
+        return None
+
+
+# ─── Public Entry Point for Query Expansion ──────────────────────────────────
+
+async def expand_query(
+    query: str,
+    provider: str = "gemini",
+    max_expansions: int | None = None,
+    use_llm: bool = False,
+) -> list[str]:
+    """
+    Expands a query into paraphrased variants for improved retrieval recall.
+
+    Returns a list of query variants INCLUDING the original query as the first
+    element. The caller can retrieve for each variant and merge results.
+
+    - If `use_llm` is True, attempts LLM-based rewriting first.
+    - Otherwise uses deterministic synonym expansion (zero LLM cost).
+    """
+    if max_expansions is None:
+        max_expansions = settings.QUERY_EXPANSION_MAX_REWRITES
+
+    if not query or max_expansions <= 0:
+        return [query]
+
+    variants: list[str] = [query]
+
+    if use_llm and (settings.GEMINI_API_KEY or settings.GROQ_API_KEY):
+        llm_variants = await expand_query_llm(query, provider, max_expansions)
+        for v in llm_variants:
+            if v and v not in variants:
+                variants.append(v)
+    else:
+        synonym_variants = expand_query_synonyms(query, max_expansions)
+        for v in synonym_variants:
+            if v not in variants:
+                variants.append(v)
+
+    return variants
+
 PLANNER_PROMPT = (
     "You are Lexis Query Planner. Decompose the user's complex inquiry into focused, "
     "independent search sub-queries so retrieval maximizes recall and precision.\n\n"

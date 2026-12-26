@@ -329,7 +329,7 @@ def test_build_prompt_and_build_prompt_with_web_citations():
         ),
         score=0.92,
     )
-    doc_prompt = build_prompt("What is the failover target?", [node])
+    doc_prompt, _trunc_info = build_prompt("What is the failover target?", [node])
     assert "Source: spec.pdf, Page: 4" in doc_prompt
     assert "[Page X]" in doc_prompt
     assert "Failover completes in under 450ms." in doc_prompt
@@ -337,7 +337,7 @@ def test_build_prompt_and_build_prompt_with_web_citations():
     web_results = [
         {"title": "Raft Consensus", "url": "https://raft.github.io", "content": "Leader election overview."}
     ]
-    hybrid_prompt = build_prompt_with_web("Explain failover", [node], web_results)
+    hybrid_prompt, _trunc_info = build_prompt_with_web("Explain failover", [node], web_results)
     assert "[Document Sources]" in hybrid_prompt
     assert "[Web Sources]" in hybrid_prompt
     assert "[Web N: Title](url)" in hybrid_prompt

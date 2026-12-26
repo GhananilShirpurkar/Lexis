@@ -2,6 +2,8 @@ import os
 import tempfile
 import shutil
 import uuid
+import hashlib
+import math
 from typing import AsyncGenerator
 from contextvars import ContextVar
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,6 +11,7 @@ from llama_index.core import VectorStoreIndex, SimpleDirectoryReader, Settings
 from llama_index.core.llms.mock import MockLLM
 from llama_index.core.embeddings import MockEmbedding
 from llama_index.core.node_parser import SentenceSplitter
+from llama_index.core.schema import NodeWithScore
 from app.config import settings
 from app.rag import elasticsearch_store as es_store
 from app.rag.hybrid import (
@@ -18,8 +21,9 @@ from app.rag.hybrid import (
     hybrid_retrieve,
     rerank_nodes,
 )
+from app.rag.retrieval_telemetry import record_query
 from app.rag.semantic_cache import semantic_cache
-from app.rag.query_router import plan_query, format_plan_instructions
+from app.rag.query_router import plan_query, format_plan_instructions, expand_query
 from app.rag.text_utils import sanitize_text
 from app.storage.r2_client import delete_file, get_r2_client
 import logging
@@ -91,6 +95,163 @@ def _dedup_subquery_nodes(tagged_nodes: list[tuple[str, object]]) -> list:
         merged.append(nws)
     merged.sort(key=lambda x: x.score or 0.0, reverse=True)
     return merged
+
+
+def _estimate_tokens(text: str) -> int:
+    """Rough token estimate: ~4 characters per token."""
+    return max(1, len(text) // 4)
+
+
+def _self_correct_query(query: str) -> str:
+    """
+    Self-correction for failed retrieval.
+
+    Rewrites the query to be broader and more likely to match document content:
+    - Removes negation words (not, no, never, without, etc.)
+    - Removes restrictive qualifiers (exactly, specifically, only)
+    - Keeps key content terms
+
+    Returns the corrected query, or the original if no correction applies.
+    """
+    if not query:
+        return query
+
+    corrected = query.strip()
+
+    # Remove negation words
+    negation_patterns = [
+        r"\bnot\b", r"\bno\b", r"\bnever\b", r"\bwithout\b", r"\bnone\b",
+        r"\bneither\b", r"\bnor\b",
+    ]
+    for pat in negation_patterns:
+        corrected = re.sub(pat, "", corrected, flags=re.IGNORECASE)
+
+    # Remove restrictive qualifiers
+    restrictive_patterns = [
+        r"\bexactly\b", r"\bspecifically\b", r"\bonly\b", r"\bjust\b",
+        r"\bsimply\b", r"\bmerely\b",
+    ]
+    for pat in restrictive_patterns:
+        corrected = re.sub(pat, "", corrected, flags=re.IGNORECASE)
+
+    # Clean up extra whitespace and punctuation
+    corrected = re.sub(r"\s+", " ", corrected).strip()
+    corrected = re.sub(r"[,;:]\s*$", "", corrected).strip()
+
+    # If correction removed too much, return original
+    if len(corrected) < 3 or corrected.lower() == query.lower():
+        return query
+
+    return corrected
+
+
+def _mmr_diversify(
+    nodes: list[NodeWithScore],
+    query: str,
+    top_k: int,
+    lambda_param: float = 0.7,
+    max_per_page: int = 2,
+) -> list[NodeWithScore]:
+    """
+    Maximal Marginal Relevance diversification to prevent result clustering
+    on a single page/section. Selects nodes that are both relevant to the
+    query and dissimilar to already-selected nodes.
+    """
+    if not nodes or top_k <= 0:
+        return []
+
+    # Track per-page counts for diversification cap
+    page_counts: dict[str, int] = {}
+    selected: list[NodeWithScore] = []
+    remaining = list(nodes)
+
+    # Simple text-similarity proxy using word overlap
+    def _text_overlap(a: str, b: str) -> float:
+        tokens_a = set(a.lower().split())
+        tokens_b = set(b.lower().split())
+        if not tokens_a or not tokens_b:
+            return 0.0
+        intersection = len(tokens_a & tokens_b)
+        union = len(tokens_a | tokens_b)
+        return intersection / union if union > 0 else 0.0
+
+    query_text = (query or "").lower()
+
+    while remaining and len(selected) < top_k:
+        best_idx = -1
+        best_mmr_score = -float("inf")
+
+        for i, candidate in enumerate(remaining):
+            # Page cap check
+            meta = candidate.node.metadata or {}
+            page_key = str(meta.get("page_label", meta.get("page_num", "unknown")))
+            if page_counts.get(page_key, 0) >= max_per_page:
+                continue
+
+            # Relevance: candidate's existing score (already RRF + rerank)
+            relevance = float(candidate.score or 0.0)
+
+            # Diversity: max similarity to already-selected nodes
+            candidate_text = (candidate.node.get_content() if hasattr(candidate.node, "get_content") else (candidate.node.text or ""))
+            if selected:
+                max_sim = max(
+                    _text_overlap(candidate_text, (s.node.get_content() if hasattr(s.node, "get_content") else (s.node.text or "")))
+                    for s in selected
+                )
+            else:
+                max_sim = 0.0
+
+            # Also factor query relevance (how well candidate matches query terms)
+            query_sim = _text_overlap(candidate_text, query_text)
+
+            mmr = lambda_param * relevance - (1 - lambda_param) * max_sim + 0.1 * query_sim
+
+            if mmr > best_mmr_score:
+                best_mmr_score = mmr
+                best_idx = i
+
+        if best_idx == -1:
+            break
+
+        best = remaining.pop(best_idx)
+        page_key = str((best.node.metadata or {}).get("page_label", best.node.metadata.get("page_num", "unknown")))
+        page_counts[page_key] = page_counts.get(page_key, 0) + 1
+        selected.append(best)
+
+    return selected
+
+
+def _truncate_context_by_tokens(
+    nodes: list[NodeWithScore],
+    max_tokens: int,
+) -> tuple[list[NodeWithScore], bool]:
+    """
+    Truncates nodes to fit within a token budget, dropping lowest-scoring
+    chunks first. Returns (truncated_nodes, was_truncated).
+    """
+    if not nodes:
+        return nodes, False
+
+    total = sum(_estimate_tokens((n.node.get_content() if hasattr(n.node, "get_content") else (n.node.text or ""))) for n in nodes)
+    if total <= max_tokens:
+        return nodes, False
+
+    # Sort by score ascending (drop lowest first)
+    sorted_nodes = sorted(nodes, key=lambda n: n.score or 0.0)
+    kept: list[NodeWithScore] = []
+    running = 0
+
+    for n in sorted_nodes:
+        text = n.node.get_content() if hasattr(n.node, "get_content") else (n.node.text or "")
+        t = _estimate_tokens(text)
+        if running + t > max_tokens:
+            continue
+        kept.append(n)
+        running += t
+
+    # Re-sort by score descending for presentation
+    kept.sort(key=lambda n: n.score or 0.0, reverse=True)
+    return kept, len(kept) < len(nodes)
 
 
 async def _serve_semantic_cache_hit(
@@ -246,6 +407,41 @@ def generate_summary(text: str, filename: str) -> str:
     summary_excerpt = " ".join(lines[:3]) if lines else text[:300]
     return f"Document summary for '{filename}': {summary_excerpt[:350]}..."
 
+
+# ─── OCR Fallback for Scanned PDFs ───────────────────────────────────────────
+
+def _ocr_pdf(file_path: str) -> str:
+    """
+    Extract text from a scanned/image-based PDF using OCR.
+
+    Converts each PDF page to an image and runs pytesseract OCR.
+    Returns the concatenated text from all pages, or empty string on failure.
+    """
+    try:
+        from pdf2image import convert_from_path
+        import pytesseract
+
+        images = convert_from_path(file_path, dpi=200)
+        all_text = []
+        for i, image in enumerate(images):
+            try:
+                page_text = pytesseract.image_to_string(image)
+                if page_text.strip():
+                    all_text.append(f"--- Page {i + 1} ---\n{page_text.strip()}")
+            except Exception as e:
+                logger.warning(f"OCR failed for page {i + 1}: {e}")
+                continue
+
+        if all_text:
+            return "\n\n".join(all_text)
+    except ImportError:
+        logger.warning("OCR dependencies not installed (pdf2image, pytesseract). Scanned PDFs will fail.")
+    except Exception as e:
+        logger.warning(f"OCR extraction failed for {file_path}: {e}")
+
+    return ""
+
+
 # Global configuration to avoid default OpenAI API key errors
 Settings.llm = MockLLM()
 Settings.embed_model = MockEmbedding(embed_dim=1536)
@@ -254,15 +450,21 @@ def index_document(
     file_bytes: bytes,
     filename: str,
     user_id: str | int,
-    doc_id: str | int
+    doc_id: str | int,
+    chunk_size: int | None = None,
+    chunk_overlap: int | None = None,
 ) -> dict:
     """
     Parses document bytes according to its extension using LlamaIndex readers.
-    Chunks the document using SentenceSplitter, and indexes the document nodes.
+    Chunks the document using SentenceSplitter with user-configured chunk size/overlap,
+    and indexes the document nodes.
     Serializes the index locally under {STORAGE_INDICES_DIR}/{user_id}/{doc_id}.
     Returns a dictionary with the index reference, full text, and initial summary.
     """
     _, ext = os.path.splitext(filename)
+    # Resolve chunking config: explicit params > settings defaults
+    resolved_chunk_size = chunk_size if chunk_size is not None else settings.RETRIEVAL_CHUNK_SIZE if hasattr(settings, "RETRIEVAL_CHUNK_SIZE") else 512
+    resolved_chunk_overlap = chunk_overlap if chunk_overlap is not None else settings.RETRIEVAL_CHUNK_OVERLAP if hasattr(settings, "RETRIEVAL_CHUNK_OVERLAP") else 128
 
     # SimpleDirectoryReader expects physical files on disk
     with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp_file:
@@ -319,13 +521,28 @@ def index_document(
         full_text = sanitize_text(full_text) or ""
         full_text = full_text.strip()
 
+        # OCR fallback for scanned/image-based PDFs with no extractable text
+        if not full_text and ext.lower() == ".pdf":
+            logger.info(f"No extractable text from PDF {filename}; attempting OCR fallback")
+            ocr_text = _ocr_pdf(tmp_path)
+            if ocr_text:
+                full_text = sanitize_text(ocr_text) or ""
+                full_text = full_text.strip()
+                # Create a document node from OCR text
+                if full_text:
+                    from llama_index.core import Document as LlamaDocument
+                    documents = [LlamaDocument(text=full_text, metadata={"file_name": filename, "page_label": 1})]
+
         if not full_text:
             raise ValueError("EMPTY_DOCUMENT")
 
         # Build index with SentenceSplitter and active embedding model (Gemini or Mock)
         embed_model = get_embed_model()
         embed_meta = get_embed_metadata()
-        splitter = SentenceSplitter()
+        splitter = SentenceSplitter(
+            chunk_size=resolved_chunk_size,
+            chunk_overlap=resolved_chunk_overlap,
+        )
         index = VectorStoreIndex.from_documents(
             documents,
             transformations=[splitter],
@@ -339,6 +556,27 @@ def index_document(
         os.makedirs(persist_dir, exist_ok=True)
         index.storage_context.persist(persist_dir=persist_dir)
         write_retrieval_meta(persist_dir, embed_meta)
+
+        # Persist BM25Okapi model for faster sparse retrieval on subsequent queries
+        try:
+            from app.rag.hybrid import save_bm25_model, BM25Okapi, tokenize
+            docstore_nodes = list(index.docstore.docs.values()) if getattr(index, "docstore", None) else []
+            if docstore_nodes:
+                tokenized_corpus = [
+                    tokenize(n.get_content() if hasattr(n, "get_content") else (n.text or "")) for n in docstore_nodes
+                ]
+                non_empty = [(n, t) for n, t in zip(docstore_nodes, tokenized_corpus) if t]
+                if len(non_empty) > 1:
+                    bm25_nodes = [n for n, _ in non_empty]
+                    bm25_corpus = [t for _, t in non_empty]
+                    bm25_model = BM25Okapi(bm25_corpus)
+                    bm25_node_ids = [
+                        str(getattr(n, "node_id", None) or getattr(n, "id_", i))
+                        for i, n in enumerate(bm25_nodes)
+                    ]
+                    save_bm25_model(persist_dir, bm25_model, bm25_corpus, bm25_node_ids)
+        except Exception as bm_err:
+            logger.warning(f"Failed to persist BM25 model for {user_id}/{doc_id}: {bm_err}")
 
         # Optional sparse indexing into Elasticsearch (no-op unless configured)
         if es_store.is_configured():
@@ -366,7 +604,12 @@ def index_document(
         return {
             "summary": summary,
             "text": full_text,
-            "index": index
+            "index": index,
+            "embedding_model_version": embed_meta.get("embed_model"),
+            "chunk_config": {
+                "chunk_size": resolved_chunk_size,
+                "chunk_overlap": resolved_chunk_overlap,
+            },
         }
     except Exception as e:
         # Rollback uploaded file from storage (Tigris)
@@ -451,11 +694,58 @@ def retrieve_context(user_id: str, doc_id: str, query: str, top_k: int = 5) -> l
     return nodes
 
 
-def build_prompt(query: str, nodes: list) -> str:
+async def aretrieve_context(
+    user_id: str,
+    doc_id: str,
+    query: str,
+    top_k: int = 5,
+) -> list:
+    """
+    Async variant of retrieve_context that runs the synchronous LlamaIndex
+    retrieval in a thread pool, avoiding blocking the event loop.
+    """
+    return await asyncio.to_thread(retrieve_context, user_id, doc_id, query, top_k)
+
+
+def build_prompt(
+    query: str,
+    nodes: list,
+    max_tokens: int | None = None,
+    diversify: bool = True,
+) -> tuple[str, dict]:
     """
     Combines retrieved context chunks, system prompt, and user query.
-    Enforces adaptive depth, clean markdown syntax, and standard [Page X] inline citations.
+    Applies MMR diversification and token-budget truncation before building context.
+    Returns (prompt_string, truncation_info).
     """
+    if max_tokens is None:
+        max_tokens = settings.MAX_CONTEXT_TOKENS
+
+    truncation_info = {
+        "original_chunk_count": len(nodes),
+        "final_chunk_count": len(nodes),
+        "diversified": False,
+        "truncated": False,
+    }
+
+    # Apply MMR diversification to avoid page clustering
+    if diversify and len(nodes) > 1:
+        nodes = _mmr_diversify(
+            nodes=nodes,
+            query=query,
+            top_k=min(len(nodes), 8),  # cap before token budget
+            lambda_param=0.7,
+            max_per_page=2,
+        )
+        truncation_info["diversified"] = True
+        truncation_info["final_chunk_count"] = len(nodes)
+
+    # Apply token budget truncation (drop lowest-scoring chunks first)
+    if max_tokens and max_tokens > 0:
+        nodes, was_truncated = _truncate_context_by_tokens(nodes, max_tokens)
+        truncation_info["truncated"] = was_truncated
+        truncation_info["final_chunk_count"] = len(nodes)
+
     system_prompt = (
         "You are Lexis, an expert precision retrieval assistant for documents.\n\n"
         "Core Response Guidelines:\n"
@@ -475,17 +765,56 @@ def build_prompt(query: str, nodes: list) -> str:
         file_name = metadata.get("file_name", "document")
         context_str += f"--- Chunk {i+1} (Source: {file_name}, Page: {page_num}) ---\n"
         context_str += node.node.text.strip() + "\n\n"
-        
-    return system_prompt.format(context=context_str.strip(), query=query)
+
+    if truncation_info["truncated"]:
+        context_str += "\n[Note: Some retrieved chunks were omitted to fit the context budget.]\n"
+
+    return system_prompt.format(context=context_str.strip(), query=query), truncation_info
 
 
-def build_prompt_with_web(query: str, doc_nodes: list | None, web_results: list[dict]) -> str:
+def build_prompt_with_web(
+    query: str,
+    doc_nodes: list | None,
+    web_results: list[dict],
+    max_tokens: int | None = None,
+    diversify: bool = True,
+) -> tuple[str, dict]:
     """
     Builds a combined prompt with both document context and web search results.
     Adapts the system instructions based on which source types are present.
+    Applies MMR diversification and token-budget truncation to document nodes.
+    Returns (prompt_string, truncation_info).
     """
+    if max_tokens is None:
+        max_tokens = settings.MAX_CONTEXT_TOKENS
+
+    truncation_info = {
+        "original_chunk_count": len(doc_nodes) if doc_nodes else 0,
+        "final_chunk_count": len(doc_nodes) if doc_nodes else 0,
+        "diversified": False,
+        "truncated": False,
+    }
+
     has_docs = doc_nodes and len(doc_nodes) > 0
     has_web = web_results and len(web_results) > 0
+
+    # Apply MMR diversification to document nodes
+    if diversify and has_docs and len(doc_nodes) > 1:
+        doc_nodes = _mmr_diversify(
+            nodes=doc_nodes,
+            query=query,
+            top_k=min(len(doc_nodes), 8),
+            lambda_param=0.7,
+            max_per_page=2,
+        )
+        truncation_info["diversified"] = True
+        truncation_info["final_chunk_count"] = len(doc_nodes)
+
+    # Apply token budget truncation to document nodes
+    if max_tokens and max_tokens > 0 and has_docs:
+        doc_nodes, was_truncated = _truncate_context_by_tokens(doc_nodes, max_tokens)
+        truncation_info["truncated"] = was_truncated
+        truncation_info["final_chunk_count"] = len(doc_nodes)
 
     # Build citation instructions based on available sources
     citation_instructions = ""
@@ -551,13 +880,16 @@ def build_prompt_with_web(query: str, doc_nodes: list | None, web_results: list[
 
     context_str = "\n".join(context_parts).strip()
 
+    if truncation_info["truncated"]:
+        context_str += "\n[Note: Some retrieved document chunks were omitted to fit the context budget.]\n"
+
     full_prompt = (
         system_prompt + "\n\n"
         "Retrieved Context:\n" + context_str + "\n\n"
         "User Inquiry: " + query
     )
 
-    return full_prompt
+    return full_prompt, truncation_info
 
 
 async def query(
@@ -654,24 +986,103 @@ async def query(
         try:
             if len(doc_steps) <= 1:
                 step_q = doc_steps[0]["query"] if doc_steps else user_message
-                nodes = retrieve_context(chat.user_id, chat.current_doc_id, step_q, top_k=5)
-                retrieval_meta = _last_retrieval_meta.get()
-            else:
-                tagged: list[tuple[str, object]] = []
-                meta_list: list[dict] = []
-                for step in doc_steps:
+
+                # Query expansion (v2.0): retrieve for multiple paraphrased variants
+                qx_enabled = bool((retrieval_config or {}).get("query_expansion_enabled", settings.QUERY_EXPANSION_ENABLED))
+                qx_use_llm = bool((retrieval_config or {}).get("query_expansion_use_llm", False))
+                qx_max = int((retrieval_config or {}).get("query_expansion_max_rewrites", settings.QUERY_EXPANSION_MAX_REWRITES))
+
+                if qx_enabled:
+                    query_variants = await expand_query(
+                        query=step_q,
+                        provider=provider,
+                        max_expansions=qx_max,
+                        use_llm=qx_use_llm,
+                    )
+                else:
+                    query_variants = [step_q]
+
+                # Retrieve for each variant and merge
+                all_tagged: list[tuple[str, object]] = []
+                all_meta: list[dict] = []
+                for qv in query_variants:
                     _last_retrieval_meta.set(None)
                     try:
-                        step_nodes = retrieve_context(chat.user_id, chat.current_doc_id, step["query"], top_k=5)
-                        step_meta = _last_retrieval_meta.get()
-                        if step_meta:
-                            meta_list.append(step_meta)
-                        for sn in step_nodes:
-                            tagged.append((step["query"], sn))
-                    except ValueError as step_val_err:
-                        if str(step_val_err) == "NO_CONTENT_RETRIEVED":
-                            continue
-                        raise
+                        # Call directly (not via to_thread) to preserve ContextVar
+                        variant_nodes = retrieve_context(
+                            chat.user_id,
+                            chat.current_doc_id,
+                            qv,
+                            5,
+                        )
+                        variant_meta = _last_retrieval_meta.get()
+                        if variant_meta:
+                            all_meta.append(variant_meta)
+                        for sn in variant_nodes:
+                            all_tagged.append((qv, sn))
+                    except ValueError:
+                        continue
+
+                if not all_tagged:
+                    raise ValueError("NO_CONTENT_RETRIEVED")
+
+                merged_nodes = _dedup_subquery_nodes(all_tagged)
+                if not merged_nodes:
+                    raise ValueError("NO_CONTENT_RETRIEVED")
+
+                # Re-rank merged results
+                rerank_flag = (retrieval_config or {}).get("rerank_enabled")
+                nodes, multi_reranked = rerank_nodes(
+                    query=user_message,
+                    nodes=merged_nodes,
+                    top_k=5,
+                    enabled=rerank_flag,
+                )
+
+                # Aggregate retrieval meta from all variants
+                retrieval_meta = _aggregate_retrieval_meta(all_meta, multi_reranked)
+                retrieval_meta["query_expansion"] = {
+                    "enabled": qx_enabled,
+                    "variant_count": len(query_variants),
+                    "variants": query_variants,
+                }
+
+                await record_query(
+                    user_id=str(chat.user_id),
+                    mode=(retrieval_meta or {}).get("mode", "unknown"),
+                    chunk_count=len(nodes) if nodes else 0,
+                    was_reranked=bool((retrieval_meta or {}).get("reranked")),
+                    no_content=False,
+                )
+            else:
+                async def _retrieve_step(step: dict) -> tuple[list, dict | None]:
+                    _last_retrieval_meta.set(None)
+                    try:
+                        step_nodes = await asyncio.to_thread(
+                            retrieve_context,
+                            chat.user_id,
+                            chat.current_doc_id,
+                            step["query"],
+                            5,
+                        )
+                        return step_nodes, _last_retrieval_meta.get()
+                    except ValueError:
+                        return [], None
+
+                results = await asyncio.gather(
+                    *[_retrieve_step(step) for step in doc_steps],
+                    return_exceptions=True,
+                )
+                tagged: list[tuple[str, object]] = []
+                meta_list: list[dict] = []
+                for step, result in zip(doc_steps, results):
+                    if isinstance(result, Exception):
+                        continue
+                    step_nodes, step_meta = result
+                    if step_meta:
+                        meta_list.append(step_meta)
+                    for sn in step_nodes:
+                        tagged.append((step["query"], sn))
                 merged_nodes = _dedup_subquery_nodes(tagged)
                 if not merged_nodes:
                     raise ValueError("NO_CONTENT_RETRIEVED")
@@ -683,12 +1094,74 @@ async def query(
                     enabled=rerank_flag,
                 )
                 retrieval_meta = _aggregate_retrieval_meta(meta_list, multi_reranked)
+                await record_query(
+                    user_id=str(chat.user_id),
+                    mode=(retrieval_meta or {}).get("mode", "unknown"),
+                    chunk_count=len(nodes) if nodes else 0,
+                    was_reranked=bool((retrieval_meta or {}).get("reranked")),
+                    no_content=False,
+                )
         except ValueError as val_err:
             if str(val_err) == "NO_CONTENT_RETRIEVED":
                 nodes = None  # No doc results — acceptable
-                if not web_search_enabled:
-                    yield f"data: {json.dumps({'type': 'error', 'code': 'NO_CONTENT_RETRIEVED', 'message': 'No relevant context found in document'})}\n\n"
-                    return
+                await record_query(
+                    user_id=str(chat.user_id),
+                    mode=(retrieval_config or {}).get("retrieval_mode", "unknown"),
+                    chunk_count=0,
+                    was_reranked=False,
+                    no_content=True,
+                )
+
+                # 4.2 Self-correction: retry with a broader query on NO_CONTENT_RETRIEVED
+                sc_enabled = bool((retrieval_config or {}).get("self_correction_enabled", True))
+                if sc_enabled and not web_search_enabled:
+                    corrected_q = _self_correct_query(user_message)
+                    if corrected_q != user_message:
+                        logger.info(f"Self-correction retry: '{user_message}' -> '{corrected_q}'")
+                        try:
+                            _last_retrieval_meta.set(None)
+                            sc_nodes = await asyncio.to_thread(
+                                retrieve_context,
+                                chat.user_id,
+                                chat.current_doc_id,
+                                corrected_q,
+                                5,
+                            )
+                            sc_meta = _last_retrieval_meta.get()
+                            if sc_nodes:
+                                nodes = sc_nodes
+                                retrieval_meta = sc_meta
+                                retrieval_meta = retrieval_meta or {}
+                                retrieval_meta["self_corrected"] = True
+                                retrieval_meta["original_query"] = user_message
+                                retrieval_meta["corrected_query"] = corrected_q
+                                await record_query(
+                                    user_id=str(chat.user_id),
+                                    mode=(retrieval_meta or {}).get("mode", "unknown"),
+                                    chunk_count=len(nodes) if nodes else 0,
+                                    was_reranked=bool((retrieval_meta or {}).get("reranked")),
+                                    no_content=False,
+                                )
+                                # Skip the error yield below — we have results
+                                nodes = nodes  # continue to prompt building
+                            else:
+                                raise ValueError("NO_CONTENT_RETRIEVED")
+                        except ValueError:
+                            if not web_search_enabled:
+                                yield f"data: {json.dumps({'type': 'error', 'code': 'NO_CONTENT_RETRIEVED', 'message': 'No relevant context found in document (even after query correction)'})}\n\n"
+                                return
+                        except Exception as exc:
+                            if not web_search_enabled:
+                                yield f"data: {json.dumps({'type': 'error', 'code': 'RETRIEVAL_ERROR', 'message': str(exc)})}\n\n"
+                                return
+                    else:
+                        if not web_search_enabled:
+                            yield f"data: {json.dumps({'type': 'error', 'code': 'NO_CONTENT_RETRIEVED', 'message': 'No relevant context found in document'})}\n\n"
+                            return
+                else:
+                    if not web_search_enabled:
+                        yield f"data: {json.dumps({'type': 'error', 'code': 'NO_CONTENT_RETRIEVED', 'message': 'No relevant context found in document'})}\n\n"
+                        return
             else:
                 if not web_search_enabled:
                     yield f"data: {json.dumps({'type': 'error', 'code': 'RETRIEVAL_ERROR', 'message': str(val_err)})}\n\n"
@@ -709,23 +1182,19 @@ async def query(
     system_warning = None
     if web_search_enabled:
         try:
-            from app.rag.web_search import search_web
+            from app.rag.web_search import search_web, reset_seen_urls
+
+            # Reset per-request URL dedup state
+            reset_seen_urls()
 
             web_steps = [s["query"] for s in query_plan["steps"] if s["source"] in ("web", "both")]
             if not web_steps:
                 web_steps = [user_message]
-            seen_urls: set[str] = set()
             for wq in web_steps[:2]:
-                step_results, step_warning = search_web(wq)
+                step_results, step_warning = await search_web(wq)
                 if step_warning and not system_warning:
                     system_warning = step_warning
-                for item in step_results:
-                    url = item.get("url", "")
-                    if url and url in seen_urls:
-                        continue
-                    if url:
-                        seen_urls.add(url)
-                    web_results.append(item)
+                web_results.extend(step_results)
         except Exception as web_err:
             logger.warning(f"Web search failed, continuing with local RAG / LLM: {web_err}")
             web_results = []
@@ -739,10 +1208,14 @@ async def query(
         yield f"data: {json.dumps(status_event)}\n\n"
 
     # 4. Build prompt (include multi-step plan guidance when decomposed)
+    retrieval_truncation = {"diversified": False, "truncated": False, "original_chunk_count": 0, "final_chunk_count": 0}
     if web_results or web_search_enabled:
-        prompt = format_plan_instructions(query_plan) + build_prompt_with_web(user_message, nodes, web_results)
+        prompt, trunc_info = build_prompt_with_web(user_message, nodes, web_results)
+        retrieval_truncation.update(trunc_info)
     else:
-        prompt = format_plan_instructions(query_plan) + build_prompt(user_message, nodes)
+        prompt, trunc_info = build_prompt(user_message, nodes)
+        retrieval_truncation.update(trunc_info)
+    prompt = format_plan_instructions(query_plan) + prompt
 
     # 5. Stream LLM tokens
     from app.rag.providers import stream_gemini, stream_groq, LLMUnavailableError
@@ -788,6 +1261,12 @@ async def query(
             full_text = node.node.text.strip()
             doc_id = chat.current_doc_id
 
+            # Citation confidence derived from retrieval score (normalized 0-1)
+            raw_score = float(node.score or 0.0)
+            # RRF scores are typically small (0.01-0.1), rerank scores can be larger.
+            # Normalize using sigmoid-like scaling for display.
+            confidence = round(1.0 / (1.0 + math.exp(-raw_score * 10)), 3) if raw_score > 0 else 0.0
+
             page_key = (str(doc_id), page_num)
             if page_key in seen_page_keys:
                 for c_item in grouped_citations_data:
@@ -801,7 +1280,8 @@ async def query(
                     "document_id": str(doc_id),
                     "excerpt": full_text,
                     "page_number": page_num,
-                    "doc_filename": doc_filename
+                    "doc_filename": doc_filename,
+                    "retrieval_confidence": confidence,
                 })
 
     # Build ephemeral web_sources payload (not persisted to DB)
@@ -901,6 +1381,7 @@ async def query(
         'citations': grouped_citations_data,
         'message_id': str(assistant_msg.id),
         'cache': {'hit': False},
+        'retrieval_truncation': retrieval_truncation,
     }
     if web_sources_data:
         done_payload['web_sources'] = web_sources_data
@@ -1068,13 +1549,38 @@ async def query_unified(
         enabled=rerank_flag,
     )
     unified_retrieval_meta = _aggregate_retrieval_meta(retrieval_meta_list, cross_doc_reranked)
+    await record_query(
+        user_id=str(project.user_id),
+        mode=(unified_retrieval_meta or {}).get("mode", "unknown"),
+        chunk_count=len(top_nodes) if top_nodes else 0,
+        was_reranked=bool((unified_retrieval_meta or {}).get("reranked")),
+        no_content=False,
+    )
+
+    # Apply MMR diversification + token budget to top_nodes
+    retrieval_truncation = {"diversified": False, "truncated": False, "original_chunk_count": len(top_nodes), "final_chunk_count": len(top_nodes)}
+    if len(top_nodes) > 1:
+        top_nodes = _mmr_diversify(
+            nodes=top_nodes,
+            query=user_message,
+            top_k=min(len(top_nodes), 8),
+            lambda_param=0.7,
+            max_per_page=2,
+        )
+        retrieval_truncation["diversified"] = True
+        retrieval_truncation["final_chunk_count"] = len(top_nodes)
+    top_nodes, was_truncated = _truncate_context_by_tokens(top_nodes, settings.MAX_CONTEXT_TOKENS)
+    retrieval_truncation["truncated"] = was_truncated
+    retrieval_truncation["final_chunk_count"] = len(top_nodes)
 
     if not top_nodes:
         yield f"data: {json.dumps({'type': 'error', 'code': 'NO_CONTENT_RETRIEVED', 'message': 'No relevant context found'})}\n\n"
         return
 
     # 4. Build prompt
-    prompt = format_plan_instructions(query_plan) + build_prompt(user_message, top_nodes)
+    prompt, trunc_info = build_prompt(user_message, top_nodes)
+    retrieval_truncation.update(trunc_info)
+    prompt = format_plan_instructions(query_plan) + prompt
 
     # 5. Stream LLM tokens
     from app.rag.providers import stream_gemini, stream_groq, LLMUnavailableError
@@ -1124,6 +1630,10 @@ async def query_unified(
         full_text = node.node.text.strip()
         page_key = (doc_id_str, page_num)
 
+        # Citation confidence derived from retrieval score
+        raw_score = float(node.score or 0.0)
+        confidence = round(1.0 / (1.0 + math.exp(-raw_score * 10)), 3) if raw_score > 0 else 0.0
+
         if page_key in seen_page_keys:
             for c_item in grouped_citations_data:
                 if c_item["document_id"] == doc_id_str and c_item["page_number"] == page_num:
@@ -1136,7 +1646,8 @@ async def query_unified(
                 "document_id": doc_id_str,
                 "excerpt": full_text,
                 "page_number": page_num,
-                "doc_filename": doc_filename
+                "doc_filename": doc_filename,
+                "retrieval_confidence": confidence,
             })
 
     # 7. Save messages to NeonDB atomically BEFORE yielding done event
@@ -1219,6 +1730,7 @@ async def query_unified(
         'citations': grouped_citations_data,
         'message_id': str(assistant_msg.id),
         'cache': {'hit': False},
+        'retrieval_truncation': retrieval_truncation,
     }
     if unified_retrieval_meta:
         done_payload['retrieval'] = unified_retrieval_meta
@@ -1380,6 +1892,29 @@ async def query_workspace(
         enabled=ws_rerank_flag,
     )
     workspace_retrieval_meta = _aggregate_retrieval_meta(ws_meta_list, ws_cross_doc_reranked)
+    await record_query(
+        user_id=str(workspace.user_id),
+        mode=(workspace_retrieval_meta or {}).get("mode", "unknown"),
+        chunk_count=len(top_nodes) if top_nodes else 0,
+        was_reranked=bool((workspace_retrieval_meta or {}).get("reranked")),
+        no_content=False,
+    )
+
+    # Apply MMR diversification + token budget to top_nodes
+    ws_retrieval_truncation = {"diversified": False, "truncated": False, "original_chunk_count": len(top_nodes), "final_chunk_count": len(top_nodes)}
+    if len(top_nodes) > 1:
+        top_nodes = _mmr_diversify(
+            nodes=top_nodes,
+            query=user_message,
+            top_k=min(len(top_nodes), 8),
+            lambda_param=0.7,
+            max_per_page=2,
+        )
+        ws_retrieval_truncation["diversified"] = True
+        ws_retrieval_truncation["final_chunk_count"] = len(top_nodes)
+    top_nodes, ws_was_truncated = _truncate_context_by_tokens(top_nodes, settings.MAX_CONTEXT_TOKENS)
+    ws_retrieval_truncation["truncated"] = ws_was_truncated
+    ws_retrieval_truncation["final_chunk_count"] = len(top_nodes)
 
     # 5. Fetch recent chat history window (last 10 messages per chat)
     history_context = ""
@@ -1489,6 +2024,10 @@ async def query_workspace(
         full_text = node.node.text.strip()
         page_key = (doc_id_str, page_num)
 
+        # Citation confidence derived from retrieval score
+        raw_score = float(node.score or 0.0)
+        confidence = round(1.0 / (1.0 + math.exp(-raw_score * 10)), 3) if raw_score > 0 else 0.0
+
         if page_key in seen_page_keys:
             for c_item in grouped_citations_data:
                 if c_item["document_id"] == doc_id_str and c_item["page_number"] == page_num:
@@ -1502,7 +2041,8 @@ async def query_workspace(
                 "excerpt": full_text,
                 "page_number": page_num,
                 "doc_filename": doc_filename,
-                "source_chat": source_chat
+                "source_chat": source_chat,
+                "retrieval_confidence": confidence,
             })
 
     # 9. Persist messages atomically
@@ -1594,6 +2134,7 @@ async def query_workspace(
         'citations': grouped_citations_data,
         'message_id': str(assistant_msg.id),
         'cache': {'hit': False},
+        'retrieval_truncation': ws_retrieval_truncation,
     }
     if workspace_retrieval_meta:
         done_payload['retrieval'] = workspace_retrieval_meta

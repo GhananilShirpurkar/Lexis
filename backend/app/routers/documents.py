@@ -46,7 +46,8 @@ async def upload_document(
 ):
     """
     POST /documents/upload: Accepts a file and an optional chat_id via multipart/form-data.
-    Validates file format and size, uploads it to storage, runs LlamaIndex pipeline, and returns the metadata.
+    Validates file format and size, uploads it to storage, queues LlamaIndex indexing
+    as a background task, and returns immediately with indexing_status="indexing".
     """
     # 1. Access authenticated user ID from request state
     user_id = request.state.user_id
@@ -109,50 +110,39 @@ async def upload_document(
         content_type=file.content_type
     )
 
-    # 7. Index document
-    try:
-        pipeline_result = index_document(
-            file_bytes=file_bytes,
-            filename=safe_filename,
-            user_id=user_id,
-            doc_id=doc_id
-        )
-    except ValueError as val_err:
-        if str(val_err) == "EMPTY_DOCUMENT":
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Could not extract text from this document. It may be a scanned image or corrupted."
-            )
-        raise val_err
-    except Exception as e:
-        # Note: index_document itself rolls back the uploaded file from S3 and cleans up local index,
-        # but raises the exception. We propagate it.
-        raise e
+    # 7. Resolve user chunking config for indexing
+    from app.models.user import User
+    user_result = await db.execute(select(User.settings).where(User.id == user_id))
+    user_settings_row = user_result.scalar_one_or_none()
+    user_settings = user_settings_row if isinstance(user_settings_row, dict) else {}
+    chunk_size = user_settings.get("chunk_size", settings.RETRIEVAL_CHUNK_SIZE)
+    chunk_overlap = user_settings.get("chunk_overlap", settings.RETRIEVAL_CHUNK_OVERLAP)
 
-    # 8. Calculate timestamps (matching NeonDB timezone=True format)
+    # 8. Calculate timestamps
     uploaded_at = datetime.now(timezone.utc)
     expiry_at = calculate_expiry(uploaded_at)
 
-    # 9. Perform database transaction atomically
+    # 9. Create document record with indexing_status="indexing" (pending)
     try:
         db_document = Document(
             id=doc_id,
             user_id=user_id,
             filename=safe_filename,
             r2_key=r2_key,
-            status="completed",
-            summary=pipeline_result["summary"],
+            status="pending",
+            indexing_status="indexing",
+            summary=None,
             size_bytes=len(file_bytes),
             uploaded_at=uploaded_at,
-            expiry_at=expiry_at
+            expiry_at=expiry_at,
+            chunk_config={"chunk_size": chunk_size, "chunk_overlap": chunk_overlap},
+            embedding_model_version=None,
         )
         db.add(db_document)
 
         if chat:
             chat.current_doc_id = doc_id
             chat.summary_status = "generating"
-            
-            # Initial name fallback is filename
             if chat.title == "New Chat":
                 derived_title = safe_filename
                 if len(derived_title) > 60:
@@ -160,48 +150,219 @@ async def upload_document(
                 chat.title = derived_title
 
         await db.commit()
+        await db.refresh(db_document)
         await cache.delete_pattern(f"user:{user_id}:chats:*")
         if chat:
             await cache.delete(f"chat:{chat.id}:meta")
-            background_tasks.add_task(
-                generate_document_summary,
-                chat.id,
-                doc_id,
-                safe_filename,
-                pipeline_result["text"]
-            )
-    except Exception as db_exc:
-        # Rollback db session
-        await db.rollback()
 
-        # Clean up storage upload (Tigris/S3)
+    except Exception as db_exc:
+        await db.rollback()
+        # Clean up storage upload on DB failure
         try:
             delete_file(r2_key)
         except Exception:
             pass
-
-        # Clean up local persistent index files
-        persist_dir = os.path.join(settings.STORAGE_INDICES_DIR, str(user_id), str(doc_id))
-        if os.path.exists(persist_dir):
-            try:
-                shutil.rmtree(persist_dir)
-            except Exception:
-                pass
-
         raise db_exc
 
-    invalidate_public_library()
+    # 10. Queue indexing as a background task
+    background_tasks.add_task(
+        _background_index_document,
+        file_bytes=file_bytes,
+        filename=safe_filename,
+        user_id=user_id,
+        doc_id=doc_id,
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+        chat_id=str(chat.id) if chat else None,
+    )
+
+    # 11. Trigger summary generation after indexing completes (chained in background)
+    background_tasks.add_task(
+        _background_summary_after_index,
+        chat_id=str(chat.id) if chat else None,
+        document_id=doc_id,
+        document_filename=safe_filename,
+        user_id=user_id,
+    )
 
     return {
         "id": doc_id,
         "user_id": user_id,
         "filename": safe_filename,
         "size_bytes": len(file_bytes),
-        "status": "completed",
-        "summary": pipeline_result["summary"],
+        "status": "pending",
+        "indexing_status": "indexing",
+        "summary": None,
         "uploaded_at": uploaded_at,
-        "expiry_at": expiry_at
+        "expiry_at": expiry_at,
+        "chunk_config": {"chunk_size": chunk_size, "chunk_overlap": chunk_overlap},
+        "embedding_model_version": None,
     }
+
+
+# ─── Background Indexing Tasks ───────────────────────────────────────────────
+
+async def _background_index_document(
+    file_bytes: bytes,
+    filename: str,
+    user_id: uuid.UUID,
+    doc_id: uuid.UUID,
+    chunk_size: int,
+    chunk_overlap: int,
+    chat_id: str | None = None,
+) -> None:
+    """
+    Background task: runs LlamaIndex document indexing outside the request cycle.
+    Updates the Document record with indexing_status="indexed" on success, or
+    "failed" on error, and cleans up partial artifacts.
+    """
+    from app.db.session import AsyncSessionLocal
+    import asyncio
+    import logging as _logging
+
+    _logger = _logging.getLogger(__name__)
+
+    async with AsyncSessionLocal() as session:
+        try:
+            # Run CPU/IO-bound indexing in a thread to avoid blocking the event loop
+            pipeline_result = await asyncio.to_thread(
+                index_document,
+                file_bytes=file_bytes,
+                filename=filename,
+                user_id=str(user_id),
+                doc_id=str(doc_id),
+                chunk_size=chunk_size,
+                chunk_overlap=chunk_overlap,
+            )
+
+            # Update document record on success
+            from sqlalchemy import select as sa_select
+            doc_result = await session.execute(
+                sa_select(Document).where(Document.id == doc_id)
+            )
+            doc = doc_result.scalars().first()
+            if doc:
+                doc.status = "completed"
+                doc.indexing_status = "indexed"
+                doc.summary = pipeline_result.get("summary")
+                doc.chunk_config = pipeline_result.get("chunk_config")
+                doc.embedding_model_version = pipeline_result.get("embedding_model_version")
+                session.add(doc)
+                await session.commit()
+
+            # Invalidate public library cache
+            try:
+                from app.core.caching import invalidate_public_library
+                invalidate_public_library()
+            except Exception:
+                pass
+
+            # Trigger summary generation if a chat is associated
+            if chat_id:
+                try:
+                    from app.documents.summarizer import generate_document_summary
+                    chat_uuid = uuid.UUID(chat_id)
+                    await generate_document_summary(
+                        chat_id=chat_uuid,
+                        document_id=doc_id,
+                        document_filename=filename,
+                        document_text=pipeline_result.get("text", ""),
+                    )
+                except Exception as sum_err:
+                    _logger.warning(f"Background summary generation failed for doc {doc_id}: {sum_err}")
+
+            _logger.info(f"Background indexing completed for doc {doc_id} (user {user_id})")
+
+        except ValueError as val_err:
+            if str(val_err) == "EMPTY_DOCUMENT":
+                from sqlalchemy import select as sa_select
+                doc_result = await session.execute(
+                    sa_select(Document).where(Document.id == doc_id)
+                )
+                doc = doc_result.scalars().first()
+                if doc:
+                    doc.indexing_status = "failed"
+                    doc.status = "failed"
+                    session.add(doc)
+                    await session.commit()
+            _logger.warning(f"Background indexing failed for doc {doc_id}: {val_err}")
+        except Exception as exc:
+            from sqlalchemy import select as sa_select
+            doc_result = await session.execute(
+                sa_select(Document).where(Document.id == doc_id)
+            )
+            doc = doc_result.scalars().first()
+            if doc:
+                doc.indexing_status = "failed"
+                doc.status = "failed"
+                session.add(doc)
+                await session.commit()
+
+            # Clean up storage upload on indexing failure
+            try:
+                delete_file(f"{user_id}/{doc_id}/{filename}")
+            except Exception:
+                pass
+
+            # Clean up local index directory
+            persist_dir = os.path.join(settings.STORAGE_INDICES_DIR, str(user_id), str(doc_id))
+            if os.path.exists(persist_dir):
+                try:
+                    shutil.rmtree(persist_dir)
+                except Exception:
+                    pass
+
+            _logger.error(f"Background indexing error for doc {doc_id}: {exc}", exc_info=True)
+
+
+async def _background_summary_after_index(
+    chat_id: str | None,
+    document_id: uuid.UUID,
+    document_filename: str,
+    user_id: uuid.UUID,
+) -> None:
+    """
+    Background task: waits briefly for indexing to complete, then triggers
+    document summary generation. This is a fallback in case the chained summary
+    in _background_index_document doesn't run.
+    """
+    import asyncio
+    from app.db.session import AsyncSessionLocal
+    from sqlalchemy import select as sa_select
+
+    # Poll for indexing completion (up to ~30 seconds)
+    for _ in range(30):
+        async with AsyncSessionLocal() as session:
+            doc_result = await session.execute(
+                sa_select(Document).where(Document.id == document_id)
+            )
+            doc = doc_result.scalars().first()
+            if doc and doc.indexing_status == "indexed":
+                # Indexing complete — generate summary if chat exists
+                if chat_id:
+                    try:
+                        from app.documents.summarizer import generate_document_summary
+                        chat_uuid = uuid.UUID(chat_id)
+                        await generate_document_summary(
+                            chat_id=chat_uuid,
+                            document_id=document_id,
+                            document_filename=document_filename,
+                            document_text="",  # Will be loaded from index
+                        )
+                    except Exception as sum_err:
+                        _logger = _logging.getLogger(__name__)
+                        _logger.warning(
+                            f"Fallback summary generation failed for doc {document_id}: {sum_err}"
+                        )
+                return
+            elif doc and doc.indexing_status == "failed":
+                return
+        await asyncio.sleep(1)
+
+    _logger = _logging.getLogger(__name__)
+    _logger.warning(
+        f"Indexing did not complete within timeout for doc {document_id} (user {user_id})"
+    )
 
 
 @router.get(

@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import os
+import pickle
 import re
 import threading
 from typing import Any
@@ -27,6 +28,7 @@ from rank_bm25 import BM25Okapi
 logger = logging.getLogger(__name__)
 
 RETRIEVAL_META_FILENAME = "retrieval_meta.json"
+BM25_MODEL_FILENAME = "bm25_model.pkl"
 TOKEN_PATTERN = re.compile(r"[a-z0-9]+")
 STOPWORDS = frozenset({
     "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "from",
@@ -35,6 +37,39 @@ STOPWORDS = frozenset({
 })
 
 VALID_RETRIEVAL_MODES = ("hybrid", "dense", "bm25")
+
+
+# ─── Chunk-Level Embedding Cache ──────────────────────────────────────────────
+
+class ChunkEmbeddingCache:
+    """
+    Memory cache for document chunk embeddings during indexing.
+
+    Keyed by sha256(chunk_text) so identical chunks within a document (or
+    across chunks in the same indexing batch) skip the embedding API call.
+    Redis persistence can be added later for cross-request reuse.
+    """
+
+    def __init__(self):
+        self._memory_cache: dict[str, list[float]] = {}
+
+    def _key(self, chunk_text: str) -> str:
+        return f"embcache:{hashlib.sha256(chunk_text.encode('utf-8')).hexdigest()[:32]}"
+
+    def get(self, chunk_text: str) -> list[float] | None:
+        """Retrieve a cached embedding vector for a chunk, or None."""
+        return self._memory_cache.get(self._key(chunk_text))
+
+    def set(self, chunk_text: str, vector: list[float]) -> None:
+        """Store an embedding vector for a chunk."""
+        self._memory_cache[self._key(chunk_text)] = vector
+
+    def invalidate_document(self, doc_id: str) -> int:
+        """No-op for content-hash-keyed cache (kept for interface compatibility)."""
+        return 0
+
+
+_chunk_embedding_cache = ChunkEmbeddingCache()
 
 
 # ─── Dense Embedding Backend ─────────────────────────────────────────────────
@@ -100,7 +135,17 @@ class GeminiEmbeddingModel(BaseEmbedding):
         batch_size = 100
         for i in range(0, len(texts), batch_size):
             batch = texts[i : i + batch_size]
-            all_vectors.extend(self._embed(batch, task_type="RETRIEVAL_DOCUMENT"))
+            # Check cache first; only embed uncached texts
+            cached: list[list[float] | None] = [
+                _chunk_embedding_cache.get(t) for t in batch
+            ]
+            to_embed = [(j, t) for j, (t, c) in enumerate(zip(batch, cached)) if c is None]
+            if to_embed:
+                embeddings = self._embed([t for _, t in to_embed], task_type="RETRIEVAL_DOCUMENT")
+                for (j, _), vec in zip(to_embed, embeddings):
+                    _chunk_embedding_cache.set(batch[j], vec)
+                    cached[j] = vec
+            all_vectors.extend(c for c in cached if c is not None)
         return all_vectors
 
 
@@ -212,6 +257,58 @@ def tokenize(text: str) -> list[str]:
     return filtered if filtered else tokens
 
 
+# ─── BM25 Model Persistence ───────────────────────────────────────────────────
+
+def _bm25_model_path(persist_dir: str) -> str:
+    return os.path.join(persist_dir, BM25_MODEL_FILENAME)
+
+
+def _corpus_hash(tokenized_corpus: list[list[str]]) -> str:
+    """Deterministic hash of the tokenized corpus for cache invalidation."""
+    raw = "|".join(" ".join(toks) for toks in tokenized_corpus)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def save_bm25_model(
+    persist_dir: str,
+    bm25: BM25Okapi,
+    tokenized_corpus: list[list[str]],
+    node_ids: list[str],
+) -> None:
+    """Persist the BM25Okapi model and corpus metadata to disk."""
+    try:
+        os.makedirs(persist_dir, exist_ok=True)
+        payload = {
+            "bm25": bm25,
+            "tokenized_corpus": tokenized_corpus,
+            "node_ids": node_ids,
+            "corpus_hash": _corpus_hash(tokenized_corpus),
+        }
+        with open(_bm25_model_path(persist_dir), "wb") as f:
+            pickle.dump(payload, f)
+        logger.debug(f"Saved BM25 model to {_bm25_model_path(persist_dir)}")
+    except Exception as err:
+        logger.warning(f"Failed to save BM25 model: {err}")
+
+
+def load_bm25_model(persist_dir: str) -> dict[str, Any] | None:
+    """Load a persisted BM25Okapi model if it exists and is valid."""
+    path = _bm25_model_path(persist_dir)
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "rb") as f:
+            payload = pickle.load(f)
+        if not isinstance(payload, dict):
+            return None
+        if "bm25" not in payload or "node_ids" not in payload:
+            return None
+        return payload
+    except Exception as err:
+        logger.warning(f"Failed to load BM25 model from {path}: {err}")
+        return None
+
+
 def _clone_node_with_metadata(node: BaseNode, extra_meta: dict[str, Any]) -> BaseNode:
     """Returns a shallow copy of a node with merged metadata to avoid mutating docstore."""
     copied = node.model_copy(deep=False)
@@ -221,10 +318,20 @@ def _clone_node_with_metadata(node: BaseNode, extra_meta: dict[str, Any]) -> Bas
     return copied
 
 
-def bm25_retrieve(nodes: list[BaseNode], query: str, top_k: int = 15) -> list[NodeWithScore]:
+def bm25_retrieve(
+    nodes: list[BaseNode],
+    query: str,
+    top_k: int = 15,
+    bm25_model: BM25Okapi | None = None,
+    tokenized_corpus: list[list[str]] | None = None,
+    filtered_nodes: list[BaseNode] | None = None,
+) -> list[NodeWithScore]:
     """
     Scores docstore nodes against query using BM25Okapi.
     Handles empty corpora and single-node corpora (where Okapi IDF collapses to 0).
+
+    If `bm25_model` is provided (from a persisted cache), skips model building
+    and scores the query directly against the existing model.
     """
     if not nodes or not query or top_k <= 0:
         return []
@@ -233,15 +340,34 @@ def bm25_retrieve(nodes: list[BaseNode], query: str, top_k: int = 15) -> list[No
     if not query_tokens:
         return []
 
-    tokenized_corpus = [tokenize(n.get_content() if hasattr(n, "get_content") else (n.text or "")) for n in nodes]
-    non_empty_indices = [i for i, toks in enumerate(tokenized_corpus) if toks]
+    if bm25_model is not None and filtered_nodes is not None:
+        # Use pre-built model (from persisted cache)
+        scores = bm25_model.get_scores(query_tokens)
+        scored = [
+            (idx, float(score))
+            for idx, score in enumerate(scores)
+            if score > 0.0
+        ]
+        if not scored:
+            return []
+        scored.sort(key=lambda pair: pair[1], reverse=True)
+        return [
+            NodeWithScore(node=_clone_node_with_metadata(filtered_nodes[idx], {}), score=score)
+            for idx, score in scored[:top_k]
+        ]
+
+    # Build model from scratch (original behavior)
+    tokenized_corpus_local = [
+        tokenize(n.get_content() if hasattr(n, "get_content") else (n.text or "")) for n in nodes
+    ]
+    non_empty_indices = [i for i, toks in enumerate(tokenized_corpus_local) if toks]
     if not non_empty_indices:
         return []
 
-    filtered_nodes = [nodes[i] for i in non_empty_indices]
-    filtered_corpus = [tokenized_corpus[i] for i in non_empty_indices]
+    filtered_nodes_local = [nodes[i] for i in non_empty_indices]
+    filtered_corpus = [tokenized_corpus_local[i] for i in non_empty_indices]
 
-    if len(filtered_nodes) == 1:
+    if len(filtered_nodes_local) == 1:
         # Single-chunk doc: BM25Okapi IDF is 0 for terms present in the only doc,
         # so compute exact unique query-term coverage ratio instead.
         doc_token_set = set(filtered_corpus[0])
@@ -249,10 +375,84 @@ def bm25_retrieve(nodes: list[BaseNode], query: str, top_k: int = 15) -> list[No
         if hits == 0:
             return []
         overlap_score = hits / len(set(query_tokens))
-        return [NodeWithScore(node=_clone_node_with_metadata(filtered_nodes[0], {}), score=float(overlap_score))]
+        return [NodeWithScore(node=_clone_node_with_metadata(filtered_nodes_local[0], {}), score=float(overlap_score))]
 
     bm25 = BM25Okapi(filtered_corpus)
     scores = bm25.get_scores(query_tokens)
+
+    scored = [
+        (idx, float(score))
+        for idx, score in enumerate(scores)
+        if score > 0.0
+    ]
+    if not scored:
+        return []
+
+    scored.sort(key=lambda pair: pair[1], reverse=True)
+    return [
+        NodeWithScore(node=_clone_node_with_metadata(filtered_nodes_local[idx], {}), score=score)
+        for idx, score in scored[:top_k]
+    ]
+
+
+def bm25_retrieve_cached(
+    persist_dir: str | None,
+    nodes: list[BaseNode],
+    query: str,
+    top_k: int = 15,
+) -> list[NodeWithScore]:
+    """
+    BM25 retrieval with persisted model caching.
+
+    On first call, builds the BM25Okapi model and persists it to disk.
+    On subsequent calls, loads the persisted model and skips re-tokenization
+    of the full corpus, scoring only the query against the cached model.
+    """
+    if not nodes or not query or top_k <= 0:
+        return []
+
+    tokenized_corpus = [
+        tokenize(n.get_content() if hasattr(n, "get_content") else (n.text or "")) for n in nodes
+    ]
+    non_empty_indices = [i for i, toks in enumerate(tokenized_corpus) if toks]
+    if not non_empty_indices:
+        return []
+
+    filtered_nodes = [nodes[i] for i in non_empty_indices]
+    filtered_corpus = [tokenized_corpus[i] for i in non_empty_indices]
+    node_ids = [
+        str(getattr(filtered_nodes[i], "node_id", None) or getattr(filtered_nodes[i], "id_", i))
+        for i in range(len(filtered_nodes))
+    ]
+
+    # Single-chunk doc: no model needed
+    if len(filtered_nodes) == 1:
+        doc_token_set = set(filtered_corpus[0])
+        query_tokens = tokenize(query)
+        hits = sum(1 for qt in set(query_tokens) if qt in doc_token_set)
+        if hits == 0:
+            return []
+        overlap_score = hits / len(set(query_tokens))
+        return [NodeWithScore(node=_clone_node_with_metadata(filtered_nodes[0], {}), score=float(overlap_score))]
+
+    # Try to load persisted model
+    bm25 = None
+    if persist_dir:
+        cached = load_bm25_model(persist_dir)
+        if cached is not None:
+            cached_hash = cached.get("corpus_hash")
+            current_hash = _corpus_hash(filtered_corpus)
+            if cached_hash == current_hash:
+                bm25 = cached["bm25"]
+                logger.debug(f"Loaded persisted BM25 model from {persist_dir}")
+
+    # Build if not cached
+    if bm25 is None:
+        bm25 = BM25Okapi(filtered_corpus)
+        if persist_dir:
+            save_bm25_model(persist_dir, bm25, filtered_corpus, node_ids)
+
+    scores = bm25.get_scores(tokenize(query))
 
     scored = [
         (idx, float(score))
@@ -496,10 +696,15 @@ def hybrid_retrieve(
     rerank_enabled: bool | None = None,
     user_id: str | None = None,
     doc_id: str | None = None,
+    explain: bool = False,
 ) -> tuple[list[NodeWithScore], dict[str, Any]]:
     """
     Runs hybrid retrieval (dense + BM25 -> RRF -> FlashRank cross-encoder re-ranking)
     against a loaded LlamaIndex VectorStoreIndex.
+
+    When `explain=True`, the returned meta includes per-node retrieval details
+    (dense rank/score, BM25 rank/score, RRF contribution, rerank score) for
+    observability and the /retrieval/explain endpoint.
     """
     requested_mode = (mode or settings.RETRIEVAL_MODE or "hybrid").lower()
     if requested_mode not in VALID_RETRIEVAL_MODES:
@@ -561,7 +766,7 @@ def hybrid_retrieve(
             sparse_nodes = es_hits
             sparse_backend = "elasticsearch"
         else:
-            sparse_nodes = bm25_retrieve(docstore_nodes, query, top_k=cand_k)
+            sparse_nodes = bm25_retrieve_cached(persist_dir, docstore_nodes, query, top_k=cand_k)
             sparse_backend = "bm25_okapi"
 
     # 3. Fuse candidates via Reciprocal Rank Fusion
@@ -588,6 +793,25 @@ def hybrid_retrieve(
     if not fused_nodes:
         raise ValueError("NO_CONTENT_RETRIEVED")
 
+    # Build explain info before re-ranking (captures pre-rerank RRF scores)
+    explain_nodes: list[dict[str, Any]] | None = None
+    if explain:
+        explain_nodes = []
+        for nws in fused_nodes:
+            retrieval_info = (nws.node.metadata or {}).get("retrieval") or {}
+            explain_nodes.append({
+                "node_id": str(getattr(nws.node, "node_id", None) or getattr(nws.node, "id_", "")),
+                "text_preview": (nws.node.get_content() if hasattr(nws.node, "get_content") else (nws.node.text or ""))[:200],
+                "dense_rank": retrieval_info.get("dense_rank"),
+                "bm25_rank": retrieval_info.get("bm25_rank"),
+                "dense_score": retrieval_info.get("dense_score"),
+                "bm25_score": retrieval_info.get("bm25_score"),
+                "rrf_score": retrieval_info.get("rrf_score"),
+                "sources": retrieval_info.get("sources", []),
+                "page_label": nws.node.metadata.get("page_label") if nws.node.metadata else None,
+                "file_name": nws.node.metadata.get("file_name") if nws.node.metadata else None,
+            })
+
     # 4. Cross-encoder re-ranking down to top_k
     rerank_pool = fused_nodes[:cand_k]
     final_nodes, was_reranked = rerank_nodes(
@@ -596,6 +820,16 @@ def hybrid_retrieve(
         top_k=top_k,
         enabled=use_rerank,
     )
+
+    # Attach rerank scores to explain info
+    if explain and explain_nodes is not None:
+        rerank_score_by_id: dict[str, float] = {}
+        for nws in final_nodes:
+            nid = str(getattr(nws.node, "node_id", None) or getattr(nws.node, "id_", ""))
+            retrieval_info = (nws.node.metadata or {}).get("retrieval") or {}
+            rerank_score_by_id[nid] = retrieval_info.get("rerank_score", 0.0)
+        for item in explain_nodes:
+            item["rerank_score"] = rerank_score_by_id.get(item["node_id"])
 
     meta = {
         "requested_mode": requested_mode,
@@ -608,4 +842,6 @@ def hybrid_retrieve(
         "rerank_model": settings.RERANK_MODEL if was_reranked else None,
         "dense_skipped_reason": dense_skipped_reason,
     }
+    if explain and explain_nodes is not None:
+        meta["explain_nodes"] = explain_nodes
     return final_nodes, meta

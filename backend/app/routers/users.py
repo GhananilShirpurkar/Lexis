@@ -23,6 +23,7 @@ from app.storage.r2_client import delete_file
 from app.config import settings
 from app.cache import cache
 from app.rag.semantic_cache import semantic_cache
+from app.rag.retrieval_telemetry import get_stats
 
 logger = logging.getLogger(__name__)
 
@@ -490,6 +491,12 @@ async def update_settings(
 async def get_semantic_cache_stats(request: Request):
     user_id = request.state.user_id
     return await semantic_cache.get_stats(str(user_id))
+
+
+@router.get("/me/retrieval/stats")
+async def get_retrieval_stats(request: Request):
+    user_id = request.state.user_id
+    return await get_stats(str(user_id))
 
 
 @router.delete("/me/semantic-cache")

@@ -285,13 +285,34 @@ const Dashboard = () => {
 
   // Right panel citation state
   const [citationPanel, setCitationPanel] = useState(null); // null or citation object
+  const [citationExplain, setCitationExplain] = useState(null); // retrieval explain data for clicked citation
   const [docViewerOpen, setDocViewerOpen] = useState(false);
   const [docViewerTab, setDocViewerTab] = useState('document'); // 'document' | 'summary' | 'source'
 
-  const openCitationViewer = (cit) => {
+  const openCitationViewer = async (cit) => {
     setCitationPanel(cit);
     setDocViewerTab('source');
     setDocViewerOpen(true);
+
+    // Fetch retrieval explain data for this citation's document
+    if (cit?.document_id && activeChat?.id) {
+      try {
+        const res = await apiClient.get(`/retrieval/explain`, {
+          params: {
+            doc_id: cit.document_id,
+            query: queryText,
+            top_k: 10,
+          },
+        });
+        // Find the matching chunk by page number
+        const chunks = res.data.chunks || [];
+        const matchingChunk = chunks.find(c => c.page_label == cit.page_number) || chunks[0];
+        setCitationExplain(matchingChunk || null);
+      } catch (err) {
+        console.warn('Could not fetch retrieval explain data:', err);
+        setCitationExplain(null);
+      }
+    }
   };
 
   const toggleDocViewer = () => {
@@ -861,7 +882,7 @@ const Dashboard = () => {
         }
       });
       
-      showUploadSuccess(`Indexed successfully: ${res.data.filename}`);
+      showUploadSuccess(`Uploaded: ${res.data.filename} (indexing…)`);
 
       // 1. Immediately activate document workspace with document info from upload response
       const updatedChat = {
@@ -869,7 +890,8 @@ const Dashboard = () => {
         current_doc_id: res.data.id,
         display_name: res.data.filename || targetChat.display_name,
         title: targetChat.title === 'New Chat' ? res.data.filename : targetChat.title,
-        summary_status: 'generating'
+        summary_status: 'generating',
+        indexing_status: res.data.indexing_status || 'indexing',
       };
       setChats(prevChats => prevChats.map(c => c.id === targetChat.id ? updatedChat : c));
       setActiveChat(updatedChat);
@@ -936,7 +958,7 @@ const Dashboard = () => {
         headers: { 'Content-Type': 'multipart/form-data' }
       });
 
-      showUploadSuccess(`Indexed successfully: ${res.data.filename}`);
+      showUploadSuccess(`Uploaded: ${res.data.filename} (indexing…)`);
       setShowNewSessionModal(false);
 
       // 1. Immediately activate document workspace with document info from upload response
@@ -945,7 +967,8 @@ const Dashboard = () => {
         current_doc_id: res.data.id,
         display_name: res.data.filename || newChat.display_name,
         title: newChat.title === 'New Session' ? res.data.filename : newChat.title,
-        summary_status: 'generating'
+        summary_status: 'generating',
+        indexing_status: res.data.indexing_status || 'indexing',
       };
       setChats(prev => prev.map(c => c.id === newChat.id ? updatedChat : c));
       setActiveChat(updatedChat);
@@ -1067,6 +1090,12 @@ const Dashboard = () => {
         toast?.error?.('Could not initialize session.');
         return;
       }
+    }
+
+    // Block queries while document is still indexing
+    if (targetChat.current_doc_id && targetChat.indexing_status === 'indexing') {
+      toast?.error?.('Document is still indexing. Please wait a moment and try again.');
+      return;
     }
 
     const userMessageText = queryText;
@@ -1350,6 +1379,12 @@ const Dashboard = () => {
                               <span className="rail-session-title">{getChatTitle(chat)}</span>
                               {docType && !chat.isOptimistic && (
                                 <span className="rail-session-doc-tag">{docType}</span>
+                              )}
+                              {chat.indexing_status === 'indexing' && (
+                                <span className="rail-session-doc-tag indexing">indexing</span>
+                              )}
+                              {chat.indexing_status === 'failed' && (
+                                <span className="rail-session-doc-tag failed">index failed</span>
                               )}
                               {chat.isOptimistic ? (
                                 <span className="rail-session-doc-tag">...</span>

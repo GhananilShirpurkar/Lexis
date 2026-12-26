@@ -1,8 +1,9 @@
 import uuid
 from datetime import datetime
+from typing import Any, Dict, Optional
 from sqlalchemy import String, DateTime, func, ForeignKey, BigInteger, Index
 from sqlalchemy.orm import Mapped, mapped_column, relationship
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import UUID, JSON
 
 from app.db.base_class import Base
 
@@ -18,6 +19,7 @@ class Document(Base):
     filename: Mapped[str] = mapped_column(String(255), nullable=False)
     r2_key: Mapped[str] = mapped_column(String(1024), unique=True, nullable=False)
     status: Mapped[str] = mapped_column(String(50), server_default="pending", nullable=False)
+    indexing_status: Mapped[str] = mapped_column(String(50), server_default="indexed", nullable=False)
     summary: Mapped[str | None] = mapped_column(String, nullable=True)
     size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
     uploaded_at: Mapped[datetime] = mapped_column(
@@ -26,6 +28,8 @@ class Document(Base):
     expiry_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
     )
+    chunk_config: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)
+    embedding_model_version: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     
     # Relationships
     user: Mapped["User"] = relationship("User", back_populates="documents")
@@ -36,4 +40,5 @@ class Document(Base):
 
     __table_args__ = (
         Index("ix_documents_expiry_status", "expiry_at", "status"),
+        Index("ix_documents_indexing_status", "indexing_status"),
     )

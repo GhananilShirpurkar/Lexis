@@ -11,6 +11,7 @@ from app.routers.notifications import router as notifications_router
 from app.routers.users import router as users_router
 from app.routers.public import router as public_router
 from app.routers.workspaces import router as workspaces_router
+from app.routers.retrieval import router as retrieval_router
 from app.core.caching import cached_endpoint, health_cache
 from app.db import base  # Register all models in SQLAlchemy registry
 
@@ -30,6 +31,7 @@ app.include_router(notifications_router)
 app.include_router(users_router)
 app.include_router(public_router)
 app.include_router(workspaces_router)
+app.include_router(retrieval_router)
 
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler

@@ -1,51 +1,78 @@
 """
 Tavily Web Search Service for LEXIS RAG Pipeline.
 
-Provides web search capability with in-memory caching (10-min TTL)
+Provides web search capability with Redis-backed caching (10-min TTL)
 and rate limiting (1 search per 3 seconds). Results are ephemeral —
 not persisted to DB, only included in SSE response payloads.
+URL deduplication across multi-step web sub-queries is supported.
 """
 import time
 import hashlib
 import logging
+import asyncio
 from typing import Optional
 from app.config import settings
+from app.cache import redis_client
 
 logger = logging.getLogger(__name__)
 
-# In-memory cache: { query_hash: { "results": [...], "timestamp": float } }
-_search_cache: dict[str, dict] = {}
+# Redis cache TTL for search results
 _CACHE_TTL_SECONDS = 600  # 10 minutes
 
-# Rate limiter state
+# Rate limiter state (in-memory, per-process)
 _last_search_time: float = 0.0
 _RATE_LIMIT_INTERVAL = 3.0  # seconds
+
+# In-memory set of URLs seen in the current request (for dedup within multi-step queries)
+# Reset at the start of each RAG query via reset_seen_urls()
+_seen_urls_request: set[str] = set()
+
+
+def reset_seen_urls() -> None:
+    """Reset the per-request URL dedup set. Call at the start of each RAG query."""
+    _seen_urls_request.clear()
+
+
+def is_url_seen(url: str) -> bool:
+    """Check if a URL was already seen in this request."""
+    return url in _seen_urls_request
+
+
+def mark_url_seen(url: str) -> None:
+    """Mark a URL as seen in this request."""
+    _seen_urls_request.add(url)
 
 
 def _cache_key(query: str, max_results: int, depth: str) -> str:
     raw = f"{query.lower().strip()}|{max_results}|{depth}"
-    return hashlib.sha256(raw.encode()).hexdigest()
+    return f"webcache:{hashlib.sha256(raw.encode()).hexdigest()}"
 
 
-def _get_cached(key: str) -> Optional[list[dict]]:
-    entry = _search_cache.get(key)
-    if entry and (time.time() - entry["timestamp"]) < _CACHE_TTL_SECONDS:
-        logger.debug(f"Tavily cache HIT for key {key[:12]}...")
-        return entry["results"]
-    if entry:
-        del _search_cache[key]
+async def _get_cached(key: str) -> Optional[list[dict]]:
+    """Retrieve cached search results from Redis."""
+    try:
+        raw = await redis_client.get(key)
+        if raw:
+            import json
+            entry = json.loads(raw)
+            if time.time() - entry.get("timestamp", 0) < _CACHE_TTL_SECONDS:
+                logger.debug(f"Tavily Redis cache HIT for key {key[:16]}...")
+                return entry.get("results", [])
+            # Expired — delete
+            await redis_client.delete(key)
+    except Exception as err:
+        logger.debug(f"Tavily Redis cache get failed: {err}")
     return None
 
 
-def _set_cached(key: str, results: list[dict]):
-    # Evict stale entries if cache grows too large
-    if len(_search_cache) > 200:
-        now = time.time()
-        stale_keys = [k for k, v in _search_cache.items() if now - v["timestamp"] > _CACHE_TTL_SECONDS]
-        for k in stale_keys:
-            del _search_cache[k]
-
-    _search_cache[key] = {"results": results, "timestamp": time.time()}
+async def _set_cached(key: str, results: list[dict]) -> None:
+    """Store search results in Redis with TTL."""
+    try:
+        import json
+        payload = {"results": results, "timestamp": time.time()}
+        await redis_client.setex(key, _CACHE_TTL_SECONDS, json.dumps(payload))
+    except Exception as err:
+        logger.debug(f"Tavily Redis cache set failed: {err}")
 
 
 def _check_rate_limit() -> bool:
@@ -57,10 +84,11 @@ def _check_rate_limit() -> bool:
     return True
 
 
-def search_web(
+async def search_web(
     query: str,
     max_results: int | None = None,
-    search_depth: str | None = None
+    search_depth: str | None = None,
+    dedup_urls: bool = True,
 ) -> tuple[list[dict], str | None]:
     """
     Performs a Tavily web search and returns formatted results along with an optional system warning.
@@ -68,6 +96,12 @@ def search_web(
     Returns tuple: (list of dicts, system_warning_string_or_None)
     Each result dict: { "title": str, "url": str, "content": str, "score": float }
     Returns ([], warning_msg) on error (graceful degradation).
+
+    Args:
+        query: Search query string
+        max_results: Maximum number of results to return
+        search_depth: Tavily search depth ("basic" or "advanced")
+        dedup_urls: If True, skip URLs already seen in this request
     """
     if not settings.TAVILY_API_KEY:
         logger.warning("TAVILY_API_KEY not configured — web search disabled")
@@ -76,10 +110,15 @@ def search_web(
     max_results = max_results or settings.TAVILY_MAX_RESULTS
     search_depth = search_depth or settings.TAVILY_SEARCH_DEPTH
 
-    # Check cache first
+    # Check Redis cache first
     key = _cache_key(query, max_results, search_depth)
-    cached = _get_cached(key)
+    cached = await _get_cached(key)
     if cached is not None:
+        # Filter out already-seen URLs if dedup is requested
+        if dedup_urls:
+            cached = [r for r in cached if not is_url_seen(r.get("url", ""))]
+            for r in cached:
+                mark_url_seen(r.get("url", ""))
         return cached, None
 
     # Rate limit check
@@ -101,34 +140,24 @@ def search_web(
             )
 
         # Execute Tavily search via Circuit Breaker
-        import asyncio
-        loop = asyncio.get_event_loop() if asyncio.get_event_loop().is_running() else None
-        
-        # If in async context, run via tavily_breaker.call
         try:
-            # Handle sync call inside circuit breaker runner
-            if loop and loop.is_running():
-                response = tavily_breaker.semaphore
-                # Direct invocation using tavily_breaker logic
-                now = time.time()
-                if tavily_breaker.state == "OPEN":
-                    if now - tavily_breaker.last_state_change > tavily_breaker.recovery_timeout:
-                        tavily_breaker.state = "HALF-OPEN"
-                        tavily_breaker.last_state_change = now
-                    else:
-                        raise CircuitBreakerOpenException(
-                            "tavily", "Circuit breaker is OPEN. Web search temporarily offline."
-                        )
-                
-                # Perform call with timeout
-                start = time.time()
-                response = _do_search()
-                if time.time() - start > tavily_breaker.call_timeout:
-                    tavily_breaker._record_failure(TimeoutError("Tavily search call timed out"))
-                    return [], "Web search request timed out"
-                tavily_breaker._record_success()
-            else:
-                response = _do_search()
+            now = time.time()
+            if tavily_breaker.state == "OPEN":
+                if now - tavily_breaker.last_state_change > tavily_breaker.recovery_timeout:
+                    tavily_breaker.state = "HALF-OPEN"
+                    tavily_breaker.last_state_change = now
+                else:
+                    raise CircuitBreakerOpenException(
+                        "tavily", "Circuit breaker is OPEN. Web search temporarily offline."
+                    )
+
+            # Perform call with timeout
+            start = time.time()
+            response = await asyncio.to_thread(_do_search)
+            if time.time() - start > tavily_breaker.call_timeout:
+                tavily_breaker._record_failure(TimeoutError("Tavily search call timed out"))
+                return [], "Web search request timed out"
+            tavily_breaker._record_success()
         except CircuitBreakerOpenException as cbo:
             logger.warning(f"Tavily Circuit Breaker OPEN: {cbo}")
             return [], "⚠️ Web search temporarily offline"
@@ -150,6 +179,13 @@ def search_web(
         per_result_max = max(500, max_total_chars // max(1, len(raw_results)))
 
         for item in raw_results:
+            url = item.get("url", "")
+            # Skip already-seen URLs (dedup across sub-queries)
+            if dedup_urls and url and is_url_seen(url):
+                continue
+            if url:
+                mark_url_seen(url)
+
             content_str = (item.get("content") or "").strip()
             if len(content_str) > per_result_max:
                 content_str = content_str[:per_result_max] + "..."
@@ -164,13 +200,13 @@ def search_web(
             current_total_chars += len(content_str)
             results.append({
                 "title": item.get("title", "Untitled"),
-                "url": item.get("url", ""),
+                "url": url,
                 "content": content_str,
                 "score": item.get("score", 0.0),
             })
 
-        # Cache the results
-        _set_cached(key, results)
+        # Cache the results in Redis
+        await _set_cached(key, results)
         logger.info(f"Tavily search returned {len(results)} results for: {query[:60]}...")
         return results, None
 

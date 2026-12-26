@@ -474,4 +474,126 @@ class SemanticCache:
         }
 
 
+async def adjust_threshold(
+    user_id: str,
+    current_threshold: float | None = None,
+    min_threshold: float = 0.80,
+    max_threshold: float = 0.99,
+    low_hit_rate: float = 0.05,
+    high_hit_rate: float = 0.40,
+    adjustment: float = 0.02,
+) -> dict[str, Any]:
+    """
+    Dynamically tune the semantic cache threshold based on observed hit rates.
+
+    - If hit rate < low_hit_rate (5%): lower threshold to increase cache reuse
+    - If hit rate > high_hit_rate (40%): raise threshold to avoid stale answers
+    - Clamps to [min_threshold, max_threshold]
+
+    Returns the new threshold and the stats that triggered the adjustment.
+    """
+    stats = await get_stats(user_id)
+    hit_rate = stats.get("hit_rate", 0.0)
+    threshold = current_threshold if current_threshold is not None else settings.SEMANTIC_CACHE_THRESHOLD
+    total_lookups = stats.get("exact_hits", 0) + stats.get("semantic_hits", 0) + stats.get("misses", 0)
+
+    new_threshold = threshold
+    reason = "no_change"
+
+    if hit_rate < low_hit_rate and total_lookups > 10:
+        # Too few hits — lower threshold to catch more near-matches
+        new_threshold = max(min_threshold, threshold - adjustment)
+        reason = "lowered_for_more_hits"
+    elif hit_rate > high_hit_rate and total_lookups > 10:
+        # Too many hits — raise threshold to ensure freshness
+        new_threshold = min(max_threshold, threshold + adjustment / 2)
+        reason = "raised_for_freshness"
+
+    return {
+        "old_threshold": round(threshold, 4),
+        "new_threshold": round(new_threshold, 4),
+        "hit_rate": hit_rate,
+        "reason": reason,
+        "stats": stats,
+    }
+
+
+# ─── Chunk-Level Embedding Cache ──────────────────────────────────────────────
+
+class ChunkEmbeddingCache:
+    """
+    Redis-backed cache for document chunk embeddings.
+
+    Keyed by (doc_id, sha256(chunk_text)) to avoid re-embedding unchanged
+    chunks during re-indexing. Vectors are stored as base64-encoded float32
+    bytes with a TTL aligned to document retention.
+    """
+
+    def __init__(self, client: Any = None, ttl_seconds: int = 604800):
+        self._client = client
+        self._ttl = ttl_seconds
+        self._memory_cache: dict[str, list[float]] = {}
+
+    @property
+    def client(self) -> Any:
+        return self._client if self._client is not None else redis_client
+
+    def _key(self, doc_id: str, chunk_text: str) -> str:
+        chunk_hash = hashlib.sha256(chunk_text.encode("utf-8")).hexdigest()[:32]
+        return f"embcache:{doc_id}:{chunk_hash}"
+
+    async def get(self, doc_id: str, chunk_text: str) -> list[float] | None:
+        """Retrieve a cached embedding vector for a chunk, or None if not cached."""
+        # Check in-memory first
+        mem_key = f"{doc_id}:{hashlib.sha256(chunk_text.encode('utf-8')).hexdigest()[:32]}"
+        if mem_key in self._memory_cache:
+            return self._memory_cache[mem_key]
+
+        # Check Redis
+        try:
+            raw = await self.client.get(self._key(doc_id, chunk_text))
+            if raw:
+                vec = json.loads(raw)
+                self._memory_cache[mem_key] = vec
+                return vec
+        except Exception as err:
+            logger.debug(f"ChunkEmbeddingCache get failed: {err}")
+
+        return None
+
+    async def set(self, doc_id: str, chunk_text: str, vector: list[float]) -> None:
+        """Store an embedding vector for a chunk in Redis and memory."""
+        mem_key = f"{doc_id}:{hashlib.sha256(chunk_text.encode('utf-8')).hexdigest()[:32]}"
+        self._memory_cache[mem_key] = vector
+
+        try:
+            await self.client.setex(
+                self._key(doc_id, chunk_text),
+                self._ttl,
+                json.dumps(vector),
+            )
+        except Exception as err:
+            logger.debug(f"ChunkEmbeddingCache set failed: {err}")
+
+    async def invalidate_document(self, doc_id: str) -> int:
+        """Remove all cached embeddings for a document."""
+        try:
+            pattern = f"embcache:{doc_id}:*"
+            deleted = 0
+            async for key in self.client.scan_iter(match=pattern, count=100):
+                await self.client.delete(key)
+                deleted += 1
+            # Clear memory cache entries for this doc
+            prefix = f"{doc_id}:"
+            to_remove = [k for k in self._memory_cache if k.startswith(prefix)]
+            for k in to_remove:
+                del self._memory_cache[k]
+            return deleted
+        except Exception as err:
+            logger.warning(f"ChunkEmbeddingCache invalidate_document failed for {doc_id}: {err}")
+            return 0
+
+
+chunk_embedding_cache = ChunkEmbeddingCache()
+
 semantic_cache = SemanticCache()

@@ -21,5 +21,7 @@ tavily-python
 redis>=5.0.0
 rank-bm25>=0.2.2
 flashrank>=0.2.10
+pytesseract
+pdf2image
 # elasticsearch>=8.0.0,<9.0.0  # Optional: enable with ELASTICSEARCH_ENABLED=true
 

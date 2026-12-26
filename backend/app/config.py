@@ -52,11 +52,18 @@ class Settings(BaseSettings):
     GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
     GEMINI_EMBEDDING_DIM: int = 768
 
+    # Chunking defaults (overridable per-user via settings)
+    RETRIEVAL_CHUNK_SIZE: int = 512
+    RETRIEVAL_CHUNK_OVERLAP: int = 128
+
     # Optional Elasticsearch Sparse BM25 Backend (falls back to in-memory BM25Okapi)
     ELASTICSEARCH_ENABLED: bool = False
     ELASTICSEARCH_URL: str = ""
     ELASTICSEARCH_API_KEY: str = ""
     ELASTICSEARCH_INDEX: str = "lexis-chunks"
+
+    # Context budget for RAG prompts (tokens)
+    MAX_CONTEXT_TOKENS: int = 12000
 
     # Semantic Caching (v1.3)
     SEMANTIC_CACHE_ENABLED: bool = True
@@ -64,10 +71,23 @@ class Settings(BaseSettings):
     SEMANTIC_CACHE_TTL_SECONDS: int = 3600
     SEMANTIC_CACHE_MAX_ENTRIES_PER_SCOPE: int = 100
 
+    # Dynamic semantic cache threshold tuning (v2.0)
+    DYNAMIC_CACHE_THRESHOLD_ENABLED: bool = True
+    DYNAMIC_CACHE_LOW_HIT_RATE: float = 0.05
+    DYNAMIC_CACHE_HIGH_HIT_RATE: float = 0.40
+    DYNAMIC_CACHE_ADJUSTMENT: float = 0.02
+    DYNAMIC_CACHE_MIN_THRESHOLD: float = 0.80
+    DYNAMIC_CACHE_MAX_THRESHOLD: float = 0.99
+
     # Agentic Query Routing (v1.4)
     AGENTIC_ROUTING_ENABLED: bool = True
     AGENTIC_MAX_SUB_QUERIES: int = 4
     AGENTIC_PLANNER_TIMEOUT_SECONDS: float = 8.0
+
+    # Query Expansion (v2.0)
+    QUERY_EXPANSION_ENABLED: bool = True
+    QUERY_EXPANSION_MAX_REWRITES: int = 2
+    QUERY_EXPANSION_SYNONYM_ONLY: bool = True  # deterministic, no LLM call
 
     model_config = SettingsConfigDict(
         env_file=".env",

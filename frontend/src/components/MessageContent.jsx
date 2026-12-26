@@ -9,14 +9,28 @@ import { Globe, FileText } from './icons';
 
 // Simple Citation Badge Component
 const CitationBadge = ({ citation, label, onClick }) => {
+  const confidence = citation?.retrieval_confidence;
   const titleText = citation
     ? `Doc: ${citation.doc_filename || citation.document_name || 'Source'} (Page ${citation.page_number || 1})`
     : 'Unknown Document Source';
 
+  // Confidence-based styling
+  let confidenceClass = 'border-emerald-200 dark:border-emerald-500/20 text-emerald-800 dark:text-emerald-300';
+  let confidenceDot = 'bg-emerald-500';
+  if (confidence !== undefined) {
+    if (confidence < 0.4) {
+      confidenceClass = 'border-rose-200 dark:border-rose-500/20 text-rose-800 dark:text-rose-300';
+      confidenceDot = 'bg-rose-500';
+    } else if (confidence < 0.7) {
+      confidenceClass = 'border-amber-200 dark:border-amber-500/20 text-amber-800 dark:text-amber-300';
+      confidenceDot = 'bg-amber-500';
+    }
+  }
+
   return (
     <span
       className="citation-badge"
-      title={titleText}
+      title={titleText + (confidence !== undefined ? ` — Match confidence: ${Math.round(confidence * 100)}%` : '')}
       onClick={(e) => {
         e.stopPropagation();
         if (onClick) onClick();
@@ -24,6 +38,12 @@ const CitationBadge = ({ citation, label, onClick }) => {
     >
       <FileText className="w-3 h-3 inline-block mr-1 opacity-70" />
       <span className="tabular-nums">{label || 'Source'}</span>
+      {confidence !== undefined && (
+        <span
+          className={`ml-1 inline-flex h-1.5 w-1.5 rounded-full ${confidenceDot} opacity-80`}
+          title={`Confidence: ${Math.round(confidence * 100)}%`}
+        />
+      )}
     </span>
   );
 };

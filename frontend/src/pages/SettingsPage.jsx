@@ -6,6 +6,7 @@ import {
 import apiClient from '../api/client';
 import AppShell from '../components/AppShell';
 import { useTheme } from '../context/ThemeContext';
+import { useToast } from '../context/ToastContext';
 import MessageContent from '../components/MessageContent';
 
 const previewMarkdownContent = `### Sample Header
@@ -29,6 +30,7 @@ function greetUser(theme) {
 
 const SettingsPage = () => {
   const { setTheme } = useTheme();
+  const { toast } = useToast();
   const [activeTab, setActiveTab] = useState('appearance');
   const [settings, setSettings] = useState(null);
   const [originalSettings, setOriginalSettings] = useState(null);
@@ -37,10 +39,13 @@ const SettingsPage = () => {
   const [saveStatus, setSaveStatus] = useState(null);
   const [cacheStats, setCacheStats] = useState(null);
   const [clearingCache, setClearingCache] = useState(false);
+  const [retrievalStats, setRetrievalStats] = useState(null);
+  const [resettingRetrievalStats, setResettingRetrievalStats] = useState(false);
 
   useEffect(() => {
     fetchSettings();
     fetchCacheStats();
+    fetchRetrievalStats();
   }, []);
 
   const fetchCacheStats = async () => {
@@ -64,6 +69,29 @@ const SettingsPage = () => {
       setSaveStatus({ type: 'error', message: 'Failed to clear semantic cache' });
     } finally {
       setClearingCache(false);
+    }
+  };
+
+  const fetchRetrievalStats = async () => {
+    try {
+      const res = await apiClient.get('/users/me/retrieval/stats');
+      setRetrievalStats(res.data);
+    } catch (err) {
+      console.error('Failed to load retrieval stats:', err);
+    }
+  };
+
+  const handleResetRetrievalStats = async () => {
+    setResettingRetrievalStats(true);
+    try {
+      await apiClient.delete('/users/me/retrieval/stats');
+      setRetrievalStats(null);
+      setSaveStatus({ type: 'success', message: 'Retrieval stats reset' });
+      setTimeout(() => setSaveStatus(null), 3000);
+    } catch (err) {
+      setSaveStatus({ type: 'error', message: 'Failed to reset retrieval stats' });
+    } finally {
+      setResettingRetrievalStats(false);
     }
   };
 
@@ -750,6 +778,63 @@ const SettingsPage = () => {
                     ))}
                   </div>
                 </div>
+
+                {/* Chunking Configuration */}
+                <div className="settings-field-group">
+                  <div className="field-header flex-between">
+                    <div>
+                      <label className="field-label">Passage Reading Length</label>
+                      <span className="field-help-text">Smaller passages pinpoint exact facts; larger passages preserve paragraph context.</span>
+                    </div>
+                    <span className="value-badge">{settings.chunk_size} tokens (~{Math.round(settings.chunk_size * 0.75)} words)</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="128"
+                    max="2048"
+                    step="128"
+                    className="custom-range-slider"
+                    value={settings.chunk_size}
+                    onChange={e => updateSetting('chunk_size', parseInt(e.target.value))}
+                  />
+                </div>
+
+                <div className="settings-field-group">
+                  <div className="field-header flex-between">
+                    <div>
+                      <label className="field-label">Context Continuity Overlap</label>
+                      <span className="field-help-text">Ensures important sentences are not split awkwardly between passages.</span>
+                    </div>
+                    <span className="value-badge">{settings.chunk_overlap} tokens overlap</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="0"
+                    max="512"
+                    step="64"
+                    className="custom-range-slider"
+                    value={settings.chunk_overlap}
+                    onChange={e => updateSetting('chunk_overlap', parseInt(e.target.value))}
+                  />
+                </div>
+
+                {/* Re-index Trigger */}
+                <div className="settings-field-group">
+                  <button
+                    type="button"
+                    className="btn outline-btn btn-sm"
+                    onClick={() => {
+                      if (window.confirm('Re-indexing will rebuild all document vector indices with the new chunk settings. This may take several minutes and will temporarily make documents unavailable for queries. Continue?')) {
+                        // The re-index action is handled by the backend; this triggers a UI-level refresh
+                        toast?.warning?.('Re-index trigger sent to backend (coming in next release).');
+                      }
+                    }}
+                  >
+                    <RefreshCw className="icon-sm" />
+                    <span>Re-index All Documents</span>
+                  </button>
+                  <span className="field-help-text">Rebuilds all document vector indices after changing chunk settings. Documents are temporarily unavailable during re-indexing.</span>
+                </div>
               </div>
             )}
 
@@ -786,6 +871,41 @@ const SettingsPage = () => {
                     checked={settings.email_notifications}
                     onChange={v => updateSetting('email_notifications', v)}
                   />
+                </div>
+
+                {/* Retrieval Telemetry Panel */}
+                <div className="settings-field-group mt-6">
+                  <div className="section-title-box">
+                    <h3>Retrieval Telemetry</h3>
+                    <p className="section-desc">Observability metrics for document retrieval queries.</p>
+                  </div>
+                  <div className="flex-between" style={{ padding: '12px 14px', borderRadius: '10px', border: '1px solid var(--color-hairline)', backgroundColor: 'var(--color-canvas-soft)', gap: '12px', flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', gap: '16px', flexWrap: 'wrap', fontSize: '12px', color: 'var(--color-body)' }}>
+                      <span>Total Queries: <strong>{retrievalStats?.queries_total || 0}</strong></span>
+                      <span>No Content: <strong>{retrievalStats?.no_content_retrieved || 0}</strong> ({Math.round((retrievalStats?.no_content_rate || 0) * 100)}%)</span>
+                      <span>Cache Hit: <strong>{Math.round((retrievalStats?.cache_hit_rate || 0) * 100)}%</strong></span>
+                      <span>Rerank Rate: <strong>{Math.round((retrievalStats?.rerank_rate || 0) * 100)}%</strong></span>
+                      <span>Avg Chunks: <strong>{retrievalStats?.avg_chunks_per_query || 0}</strong></span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn outline-btn btn-sm"
+                      onClick={handleResetRetrievalStats}
+                    >
+                      <RotateCcw className="icon-sm" />
+                      <span>Reset Stats</span>
+                    </button>
+                  </div>
+                  {retrievalStats && Object.keys(retrievalStats.by_mode || {}).length > 0 && (
+                    <div style={{ marginTop: '10px', fontSize: '12px', color: 'var(--color-body)' }}>
+                      <span style={{ display: 'block', marginBottom: '4px', fontWeight: 600 }}>Queries by Mode:</span>
+                      {Object.entries(retrievalStats.by_mode).map(([mode, count]) => (
+                        <span key={mode} style={{ display: 'inline-block', marginRight: '12px' }}>
+                          {mode}: <strong>{count}</strong>
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
             )}
