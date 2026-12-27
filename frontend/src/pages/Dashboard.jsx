@@ -4,6 +4,7 @@ import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { optimisticUpdate } from '../utils/optimistic';
 import apiClient from '../api/client';
+import { motion } from 'motion/react';
 import { 
   Plus, MessageSquare, Paperclip, ArrowRight, Upload, X, Pencil,
   FileText, AlertTriangle, Trash2, CheckCircle, ChevronRight,
@@ -1228,7 +1229,7 @@ const Dashboard = () => {
                   ...prev,
                   {
                     role: 'assistant',
-                    content: `⚠️ ${data.message || 'Failed to generate response, please try again'}`,
+                    content: `⚠️ ${data.message || 'Failed to generate response, please try again.'}`,
                     is_error: true,
                     created_at: new Date()
                   }
@@ -1245,13 +1246,20 @@ const Dashboard = () => {
       setIsGenerating(false);
       setStreamedResponse('');
     } catch (err) {
-      console.error('Streaming response failed', err);
       setIsGenerating(false);
+      setStreamedResponse('');
+      const isNetworkError = err instanceof TypeError || err.message?.includes('fetch') || !err.message;
       setMessages(prev => [
         ...prev,
-        { role: 'assistant', content: `⚠️ CONNECTION FAILURE: ${err.message || 'Unable to generate LLM response. Verify server status.'}`, is_error: true, created_at: new Date() }
+        {
+          role: 'assistant',
+          content: isNetworkError
+            ? '⚠️ Connection failed — unable to reach the AI service. Please check your connection and try again.'
+            : `⚠️ ${err.message || 'Failed to generate response, please try again.'}`,
+          is_error: true,
+          created_at: new Date()
+        }
       ]);
-      setStreamedResponse('');
     }
   };
 
@@ -1752,7 +1760,7 @@ const Dashboard = () => {
           ) : (
             /* 2. Active State: Chat Feed + Docked Input Bar at Bottom */
             <>
-              <div className="chat-feed">
+              <div className="chat-feed" aria-busy={isGenerating}>
                 {activeChat?.current_doc_id && (
                   <DocumentOverview 
                     activeChat={activeChat} 
@@ -1761,9 +1769,12 @@ const Dashboard = () => {
                 )}
 
                 {messages.map((m, idx) => (
-                  <div 
+                  <motion.div 
                     key={idx} 
                     className={`message-bubble ${m.role === 'user' ? 'message-bubble-user' : m.is_error ? 'message-bubble-error' : 'message-bubble-assistant'}`}
+                    initial={{ opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.3, ease: [0.16, 1, 0.3, 1] }}
                     style={{
                       padding: getBubblePadding(m.role),
                       fontSize: getBubbleFontSize(),
@@ -1910,11 +1921,14 @@ const Dashboard = () => {
                         </div>
                       );
                     })()}
-                  </div>
+                  </motion.div>
                 ))}
 
                 {streamedResponse && (
-                  <div 
+                  <motion.div 
+                    initial={{ opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.3 }}
                     className="message-bubble message-bubble-assistant"
                     style={{
                       padding: getBubblePadding('assistant'),
@@ -1928,11 +1942,14 @@ const Dashboard = () => {
                       onCitationClick={openCitationViewer} 
                     />
                     <span className="streaming-cursor">█</span>
-                  </div>
+                  </motion.div>
                 )}
 
                 {isGenerating && !streamedResponse && (
-                  <div 
+                  <motion.div 
+                    initial={{ opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.3 }}
                     className="message-bubble message-bubble-assistant"
                     style={{
                       padding: getBubblePadding('assistant'),
@@ -1956,7 +1973,7 @@ const Dashboard = () => {
                             : 'Searching documents and drafting response...'}
                       </span>
                     </div>
-                  </div>
+                  </motion.div>
                 )}
 
                 <div ref={messagesEndRef} />
@@ -1999,39 +2016,42 @@ const Dashboard = () => {
 
                   <div className="chat-input-toolbar">
                     <div className="chat-toolbar-left">
-                      <button
+                      <motion.button 
                         id="web-search-toggle"
                         type="button"
                         className={`toolbar-toggle-btn ${webSearchEnabled ? 'active' : ''}`}
+                        whileTap={{ scale: 0.97 }}
                         onClick={() => setWebSearchEnabled(!webSearchEnabled)}
                         title="Enable web search to augment document retrieval with live web sources"
                       >
                         <Globe className="icon-small" />
                         <span>Web Search</span>
                         {webSearchEnabled && <span className="toolbar-dot" />}
-                      </button>
+                      </motion.button>
 
-                      <button
+                      <motion.button 
                         type="button"
                         className="toolbar-action-btn"
+                        whileTap={{ scale: 0.97 }}
                         onClick={() => fileInputRef.current?.click()}
                         title="Attach document to active session"
                       >
                         <Paperclip className="icon-small" />
                         <span className="toolbar-btn-text">Attach</span>
-                      </button>
+                      </motion.button>
                     </div>
 
                     <div className="chat-toolbar-right">
                       <span className="input-shortcut-hint">⌘ ↵ Send</span>
-                      <button 
+                      <motion.button 
                         type="submit" 
                         className="chat-submit-btn"
+                        whileTap={{ scale: 0.97 }}
                         disabled={!queryText.trim() || isGenerating}
                         title="Send query"
                       >
                         {isGenerating ? <div className="spinner-tiny" /> : <ArrowRight className="icon-small" />}
-                      </button>
+                      </motion.button>
                     </div>
                   </div>
                 </form>
