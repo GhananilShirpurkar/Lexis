@@ -149,16 +149,14 @@ const AuthPage = () => {
 
         <div className="auth-form-wrapper">
           <form onSubmit={handleSubmit} noValidate className="auth-form">
-            <div className="auth-header-content">
-              <h1 className="auth-title">
-                {isLogin ? 'Sign in to Lexis' : 'Create your account'}
-              </h1>
-              <p className="auth-subtitle">
-                {isLogin
-                  ? 'Enter your email and password to continue.'
-                  : 'Start researching documents with cited answers.'}
-              </p>
-            </div>
+            <h1 className="auth-title">
+              {isLogin ? 'Sign in to Lexis' : 'Create your account'}
+            </h1>
+            <p className="auth-subtitle">
+              {isLogin
+                ? 'Enter your email and password to continue.'
+                : 'Start researching documents with cited answers.'}
+            </p>
 
             {location.state?.message && !serverError && (
               <div className="auth-alert info" role="status">
@@ -189,8 +187,17 @@ const AuthPage = () => {
             </div>
 
             <div className="auth-field">
-              <div className="auth-password-wrapper">
-                <label htmlFor="password" className="auth-label">Password</label>
+              <div className="auth-password-input">
+                <input
+                  id="password"
+                  type={showPassword ? 'text' : 'password'}
+                  placeholder="Enter your password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className={`auth-input ${passwordError ? 'invalid' : ''}`}
+                  autoComplete={isLogin ? 'current-password' : 'new-password'}
+                  required
+                />
                 <button
                   type="button"
                   className="auth-toggle-password"
@@ -201,16 +208,6 @@ const AuthPage = () => {
                   {showPassword ? <EyeOff className="icon-small" /> : <Eye className="icon-small" />}
                 </button>
               </div>
-              <input
-                id="password"
-                type={showPassword ? 'text' : 'password'}
-                placeholder="Enter your password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className={`auth-input ${passwordError ? 'invalid' : ''}`}
-                autoComplete={isLogin ? 'current-password' : 'new-password'}
-                required
-              />
               {passwordError && <span className="auth-error">{passwordError}</span>}
             </div>
 
@@ -233,7 +230,7 @@ const AuthPage = () => {
               </div>
             )}
 
-            <button type="submit" className="auth-submit" disabled={isFormInvalid}>
+            <button type="submit" className="auth-submit" disabled={isSubmitting}>
               {isSubmitting ? (
                 <>
                   <div className="spinner" />
@@ -255,38 +252,41 @@ const AuthPage = () => {
           </div>
 
           <div className="auth-footer-bottom">
-            <span className="auth-formats">PDF · DOCX · XLSX · Markdown · HTML</span>
             <span className="auth-terms">Terms · Privacy</span>
           </div>
         </div>
       </main>
 
-      <aside className="auth-right" aria-hidden="true">
+      <aside className="auth-right">
         <div className="auth-demo">
-          <div className="auth-demo-header">
-            <FileText className="icon-tiny" />
-            <span>Q3_Architecture_Spec.pdf</span>
-            <span className="auth-doc-page">p.14</span>
-          </div>
-          <div className="auth-doc-content">
-            <span className="auth-line w-90" />
-            <span className="auth-line w-75" />
-            <div className="auth-highlight" id="highlight">
-              Failover converges in &lt;450ms with zero data loss across regions.
+          <div className="auth-doc-card">
+            <div className="auth-doc-header">
+              <FileText className="icon-tiny" />
+              <span>Q3_Architecture_Spec.pdf</span>
+              <span className="auth-doc-page">p.14</span>
             </div>
-            <span className="auth-line w-85" />
-            <span className="auth-line w-60" />
+            <div className="auth-doc-lines">
+              <span className="auth-line w-90" />
+              <span className="auth-line w-75" />
+              <div className="auth-highlight" id="highlight">
+                Failover converges in &lt;450ms with zero data loss across regions.
+              </div>
+              <span className="auth-line w-85" />
+              <span className="auth-line w-60" />
+            </div>
           </div>
-          <div className="auth-answer-overlay">
+          <div className="auth-answer-panel">
             <span className="auth-citation" id="citation-chip" tabIndex="0">
               [Page 14]
             </span>
-            <span>Multi-region failover completes in under 450ms with zero RPO.</span>
+            <span>Multi-region failover completes in under 450ms with zero RPO [p.14].</span>
           </div>
-        </div>
-        <div className="auth-demo-caption">
-          <span>Every answer links to its source.</span>
-          <span className="auth-supported-formats">PDF · DOCX · XLSX · Markdown · HTML</span>
+          <div className="auth-demo-caption">
+            Every answer links to its source.
+          </div>
+          <div className="auth-supported-formats">
+            PDF · DOCX · XLSX · Markdown · HTML
+          </div>
         </div>
       </aside>
     </div>

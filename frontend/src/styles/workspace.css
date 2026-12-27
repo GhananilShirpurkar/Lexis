@@ -2751,8 +2751,8 @@
 
 /* Dark theme defaults */
 .auth-shell {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: 1fr;
   height: 100vh;
   width: 100vw;
   background-color: #0F0F11;
@@ -2761,14 +2761,12 @@
 }
 
 .auth-left {
-  flex: 0 0 45%;
-  height: 100vh;
   display: flex;
   flex-direction: column;
+  height: 100%;
+  padding: 32px;
   background-color: #0F0F11;
-  padding: 24px;
   box-sizing: border-box;
-  position: relative;
 }
 
 .auth-header {
@@ -2776,7 +2774,7 @@
   align-items: center;
   justify-content: space-between;
   padding: 0;
-  margin-bottom: 48px;
+  flex-shrink: 0;
 }
 
 .auth-brand {
@@ -2810,13 +2808,15 @@
 .auth-form-wrapper {
   flex: 1;
   display: flex;
+  flex-direction: column;
   align-items: center;
+  justify-content: center;
   padding: 0 4px;
 }
 
 .auth-form {
-  width: 100%;
   max-width: 380px;
+  width: 100%;
 }
 
 .auth-title {
@@ -2876,10 +2876,10 @@
   margin-top: 4px;
 }
 
-.auth-password-wrapper {
+.auth-password-input {
   display: flex;
   align-items: center;
-  gap: 8px;
+  width: 100%;
 }
 
 .auth-toggle-password {
@@ -2901,7 +2901,7 @@
   width: 100%;
   height: 44px;
   background: #F08A3C;
-  color: #0F0F11;
+  color: #1A0F08;
   border: none;
   border-radius: 8px;
   font-size: 14px;
@@ -2960,10 +2960,6 @@
   color: #A8A8B0;
 }
 
-.auth-formats {
-  font-family: var(--font-mono);
-}
-
 .auth-terms {
   text-decoration: underline;
 }
@@ -2974,25 +2970,29 @@
 
 /* Right column — Product demo */
 .auth-right {
-  flex: 1;
-  height: 100vh;
+  background-color: #17171A;
   display: flex;
   align-items: center;
   justify-content: center;
-  background-color: #17171A;
   padding: 48px;
-  box-sizing: border-box;
 }
 
 .auth-demo {
+  max-width: 520px;
   width: 100%;
-  max-width: 600px;
   display: flex;
   flex-direction: column;
   gap: 24px;
 }
 
-.auth-demo-header {
+.auth-doc-card {
+  background: #0F0F11;
+  border: 1px solid #34343A;
+  border-radius: 12px;
+  padding: 24px;
+}
+
+.auth-doc-header {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -3003,18 +3003,12 @@
   font-family: var(--font-mono);
   font-size: 11px;
   color: #A8A8B0;
-  background: rgba(255, 255, 255, 0.05);
-  padding: 2px 6px;
-  border-radius: 4px;
 }
 
-.auth-doc-content {
-  position: relative;
-  background: #0F0F11;
-  border: 1px solid #34343A;
-  border-radius: 12px;
-  padding: 24px;
-  min-height: 200px;
+.auth-doc-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .auth-line {
@@ -3047,11 +3041,9 @@
   box-shadow: 0 0 0 3px rgba(240, 138, 60, 0.2);
 }
 
-.auth-answer-overlay {
-  position: absolute;
-  bottom: -40px;
-  left: 24px;
-  right: 24px;
+.auth-answer-panel {
+  margin-top: -24px;
+  margin-left: 48px;
   background: #17171A;
   border: 1px solid #34343A;
   border-radius: 12px;
@@ -3059,7 +3051,6 @@
   display: flex;
   align-items: flex-start;
   gap: 12px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
 }
 
 .auth-citation {
@@ -3081,23 +3072,21 @@
   box-shadow: 0 0 0 3px rgba(240, 138, 60, 0.3);
 }
 
-.auth-answer-overlay span:not(.auth-citation) {
-  font-size: 13px;
-  color: #F4F4F5;
-  line-height: 1.5;
-}
-
 .auth-demo-caption {
-  display: flex;
-  align-items: center;
-  gap: 12px;
   font-size: 11px;
   color: #A8A8B0;
   font-family: var(--font-mono);
   letter-spacing: 0.5px;
+  text-align: center;
 }
 
-/* Mobile — hide demo, form only */
+.auth-supported-formats {
+  font-size: 11px;
+  color: #A8A8B0;
+  font-family: var(--font-mono);
+  letter-spacing: 0.5px;
+  text-align: center;
+}
 @media (max-width: 1023px) {
   .auth-shell {
     flex-direction: column;
@@ -3225,7 +3214,7 @@ html:not(.dark) .auth-highlight.highlighted {
   }
 }
 
-html:not(.dark) .auth-answer-overlay {
+html:not(.dark) .auth-answer-panel {
   background: #F5F5F7;
   border-color: #D4D4D8;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.1);
@@ -3242,15 +3231,37 @@ html:not(.dark) .auth-citation:hover, .auth-citation:focus {
   box-shadow: 0 0 0 3px rgba(234, 88, 12, 0.3);
 }
 
-html:not(.dark) .auth-answer-overlay span:not(.auth-citation) {
-  color: #111114;
+html:not(.dark) .auth-demo-caption {
+  color: #52525B;
 }
 
-html:not(.dark) .auth-demo-caption {
+html:not(.dark) .auth-supported-formats {
   color: #52525B;
 }
 
 html:not(.dark) .auth-doc-page {
   background: rgba(0, 0, 0, 0.05);
   color: #52525B;
+}
+
+@keyframes authHighlightFade {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes authHighlightFade {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
